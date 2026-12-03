@@ -843,3 +843,56 @@ async fn a_pushed_addon_url_never_holds_the_key() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_pulled_removal_is_not_undone_by_a_refresh_still_running() {
+    let (server, tables, _dir, core) = {
+        let server = MockServer::start().await;
+        let tables = mount_all(&server, &[]).await;
+        // The manifest of the placeholder **addon** answers late.
+        Mock::given(method("GET"))
+            .and(path("/abc/manifest.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(MANIFEST)
+                    .set_delay(Duration::from_millis(800)),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::start_with_options(
+            dir.path().to_path_buf(),
+            Some(backend(&server)),
+            || {},
+            Vec::new(),
+        );
+        sign_in(&core).await;
+        wait_for_table(&server, "GET", "account_settings", 1).await;
+        (server, tables, dir, core)
+    };
+    let template = format!("{}/{{real_debrid_key}}/manifest.json", server.uri());
+    core.send(Command::InstallAddon {
+        url: template.clone(),
+    });
+    wait_for(&core, "a skipped addon", |s| s.addons.len() == 1).await;
+
+    // The key arrives and starts the slow refresh; then the **addon** is removed elsewhere.
+    tables.settings.set(vec![settings_row(
+        "abc",
+        9_000_000_000_000,
+        "2026-01-01T00:00:00+00:00",
+    )]);
+    sync_tables(&server, &core).await;
+    wait_for(&core, "the key", |s| s.settings.key() == Some("abc")).await;
+    tables.addons.set(vec![addon_row(
+        &template,
+        true,
+        9_000_000_000_001,
+        "2026-01-02T00:00:00+00:00",
+    )]);
+    sync_tables(&server, &core).await;
+    wait_for(&core, "the addon gone", |s| s.addons.is_empty()).await;
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(core.state().addons.is_empty());
+}

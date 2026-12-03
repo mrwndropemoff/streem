@@ -4,7 +4,7 @@
 //! as a [`Message`]. All disk work goes through one worker, so results arrive in the order the
 //! writes were made.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -292,6 +292,9 @@ impl App {
         let mut next_notice_id = 1;
         // Installs still downloading, by id, with the **addon** URL. Removing it cancels them.
         let mut downloading: HashMap<u64, String> = HashMap::new();
+        // The ids in `downloading` that refresh an installed **addon**'s manifest. One whose
+        // **addon** is removed on another device is dropped, so it cannot bring the **addon** back.
+        let mut refreshes: HashSet<u64> = HashSet::new();
         let mut next_download_id = 1;
         // What the home rows were built from, and which build the running fetches belong to.
         let mut catalogs: Vec<CatalogSource> = Vec::new();
@@ -662,6 +665,7 @@ impl App {
                     let _ = jobs.send(StoreJob::Settings(job));
                 }
                 Message::Fetched(id, result) => {
+                    refreshes.remove(&id);
                     // Not in the map: the **addon** was removed while it was downloading.
                     if let Some(url) = downloading.remove(&id) {
                         match result {
@@ -812,6 +816,15 @@ impl App {
                 Message::Auth { .. } => {}
                 Message::Stored(Ok(StoreOutput::Addons(output))) => {
                     state.addons = output.addons;
+                    refreshes.retain(|id| {
+                        let listed = downloading
+                            .get(id)
+                            .is_some_and(|url| state.addons.iter().any(|addon| addon.url == *url));
+                        if !listed {
+                            downloading.remove(id);
+                        }
+                        listed
+                    });
                     mark_skipped(&mut state.addons, &state.settings);
                     first_load = output.loaded;
                     if !output.loaded {
@@ -948,6 +961,7 @@ impl App {
                     let id = next_download_id;
                     next_download_id += 1;
                     downloading.insert(id, url.clone());
+                    refreshes.insert(id);
                     let sender = self.sender.clone();
                     spawn_download(&client, sender, id, addon, Fetch::Refresh, url);
                 }
