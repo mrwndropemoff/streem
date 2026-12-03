@@ -994,6 +994,14 @@ impl App {
             if state.active_profile != profile_before {
                 // Another **profile** has other history and another library. What was shown
                 // goes at once; the answers still on their way for the one before are dropped.
+                // What plays belongs to the **profile** before: its position is saved there, and
+                // it stops, so no later save lands in the history of the next one.
+                save_progress(
+                    &jobs,
+                    profile_before.as_deref(),
+                    state.playback.as_ref().and_then(history::progress),
+                );
+                playback::stop(&mut state);
                 saved_progress.clear();
                 last_saved = None;
                 state.continue_watching.clear();
@@ -1259,7 +1267,8 @@ fn save_playing(jobs: &mpsc::UnboundedSender<StoreJob>, state: &State) {
 }
 
 /// The disk job for a library command, or `None` when it is ignored: adding with no ready
-/// details, or with no active **profile**. Shared by the main loop and the shutdown drain, so both ignore the same commands.
+/// details, or with no active **profile**. Shared by the main loop and the shutdown drain, so
+/// both ignore the same commands.
 fn library_job(state: &State, command: Command) -> Option<StoreJob> {
     let profile = state.active_profile.clone()?;
     let job = match command {

@@ -59,3 +59,5 @@
 - A pull reloads the active **profile**'s lists whenever a table changed, instead of looking at which **profiles** the changed rows belong to. Rows of another **profile** load as the list already shown, so `State` does not change, which is what the ticket asks for.
 - A save pushes at most one sync pass per second, and a video that plays saves every 5 seconds, so a pass runs about every 5 seconds while something plays.
 - The library screen and `Details.in_library` need no code of their own: they read `State.library`, which is now the active **profile**'s.
+- Review found that what plays kept playing after the active **profile** changed, so later saves could land in the next **profile**'s history. A **profile** change now saves the position under the **profile** before and stops playback; a test covers it. The desktop cannot reach this today, because the player covers the "Switch profile" button.
+- An ended video whose length was never reported stays in "Continue watching", because without a length it cannot count as finished.

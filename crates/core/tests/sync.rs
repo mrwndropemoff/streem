@@ -1407,3 +1407,21 @@ async fn the_same_profile_on_two_devices_keeps_the_most_recent_save() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn choosing_another_profile_while_playing_stops_and_saves_under_the_first() {
+    let (_server, _fakes, _dir, core, ana, bo) = device_with_two_profiles().await;
+    start_playing(&core).await;
+    core.send(report(600.0));
+
+    core.send(Command::SelectProfile { id: bo.clone() });
+    wait_for(&core, "Bo active and nothing playing", |s| {
+        s.active_profile.as_deref() == Some(bo.as_str()) && s.playback.is_none()
+    })
+    .await;
+    settle().await;
+    assert!(core.state().continue_watching.is_empty());
+
+    select(&core, &ana).await;
+    wait_for(&core, "Ana continues", |s| continue_positions(s) == [600.0]).await;
+}
