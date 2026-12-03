@@ -6,6 +6,7 @@ mod app;
 mod backend;
 mod history;
 mod library;
+mod party;
 mod playback;
 mod posters;
 mod profiles;
@@ -149,6 +150,13 @@ pub enum Command {
     /// Runs a sync pass now. `Core` also syncs by itself, after sign-in, every 20 seconds and
     /// a second after a local change.
     SyncNow,
+    /// Starts a **watch party** on the video playing, which every other device of the **account**
+    /// then sees in [`State::parties`]. Ignored unless something is playing under an active
+    /// **profile**, and while this device is already in one.
+    StartParty,
+    /// Leaves the **watch party** this device is in. Stopping or ending the video, starting
+    /// another one, switching **profile** and signing out leave it too.
+    LeaveParty,
 }
 
 // By hand, so that no `{:?}` of a command, in a log or a failed test, can print the key or a
@@ -255,6 +263,8 @@ impl std::fmt::Debug for Command {
                     .finish()
             }
             Command::SyncNow => f.write_str("SyncNow"),
+            Command::StartParty => f.write_str("StartParty"),
+            Command::LeaveParty => f.write_str("LeaveParty"),
         }
     }
 }
@@ -313,6 +323,30 @@ pub struct State {
     pub active_profile: Option<String>,
     /// The sync backend could not be reached by the latest request to it.
     pub offline: bool,
+    /// The **watch parties** running on the **account**'s other devices, newest first. Not the
+    /// one this device is in. Empty while the channel to the other devices cannot be reached.
+    pub parties: Vec<PartySummary>,
+    /// The **watch party** this device is in.
+    pub party: Option<ActiveParty>,
+}
+
+/// A **watch party** running on other devices of the **account**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartySummary {
+    pub party_id: String,
+    /// As in [`Playback::title`].
+    pub title: String,
+    /// The names of the **profiles** in it, sorted.
+    pub members: Vec<String>,
+}
+
+/// The **watch party** this device is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveParty {
+    pub party_id: String,
+    /// The names of the **profiles** in it, sorted. While the channel cannot be reached, only
+    /// this device's.
+    pub members: Vec<String>,
 }
 
 /// One viewer under an **account**.

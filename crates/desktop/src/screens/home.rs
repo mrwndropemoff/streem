@@ -5,7 +5,7 @@
 //! `State.home` and are drawn with [`super::continue_row`] and [`super::catalog_row`].
 
 use eframe::egui;
-use streem_core::{ContinueItem, Core, MetaPreview, State};
+use streem_core::{ContinueItem, Core, MetaPreview, PartySummary, State};
 
 use super::Textures;
 
@@ -31,6 +31,12 @@ impl HomeScreen {
             .id_salt("home")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                for party in &state.parties {
+                    ui.label(banner(party));
+                }
+                if !state.parties.is_empty() {
+                    ui.add_space(12.0);
+                }
                 if !state.continue_watching.is_empty() {
                     let items = &state.continue_watching;
                     if let Some(item) = super::continue_row(ui, items, &mut self.textures, core) {
@@ -53,4 +59,16 @@ impl HomeScreen {
             });
         opened
     }
+}
+
+/// "Sam is watching Dune", "Sam and Alex are watching Dune", "Sam and 2 others are watching
+/// Dune".
+fn banner(party: &PartySummary) -> String {
+    let who = match party.members.as_slice() {
+        [one] => format!("{one} is"),
+        [one, two] => format!("{one} and {two} are"),
+        [one, rest @ ..] => format!("{one} and {} others are", rest.len()),
+        [] => return format!("Someone is watching {}", party.title),
+    };
+    format!("{who} watching {}", party.title)
 }

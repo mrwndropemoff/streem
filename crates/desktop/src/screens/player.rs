@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use streem_core::{Command, Core, Playback, State};
+use streem_core::{ActiveParty, Command, Core, Playback, State};
 
 use crate::mpv_view::{MpvView, Track};
 
@@ -65,8 +65,9 @@ impl PlayerScreen {
                 }
             });
 
+        party_panel(&ctx, state, core);
         if self.bar_is_visible() {
-            self.bar(&ctx, playback, core, video);
+            self.bar(&ctx, playback, state.party.as_ref(), core, video);
         } else {
             ctx.set_cursor_icon(egui::CursorIcon::None);
             self.scrubbing = None;
@@ -135,7 +136,14 @@ impl PlayerScreen {
         self.last_activity.elapsed() < HIDE_AFTER || self.scrubbing.is_some() || self.menu_open
     }
 
-    fn bar(&mut self, ctx: &egui::Context, playback: &Playback, core: &Core, video: &MpvView) {
+    fn bar(
+        &mut self,
+        ctx: &egui::Context,
+        playback: &Playback,
+        state_party: Option<&ActiveParty>,
+        core: &Core,
+        video: &MpvView,
+    ) {
         egui::Area::new(egui::Id::unique("player-bar"))
             .anchor(egui::Align2::LEFT_BOTTOM, [0.0, 0.0])
             .show(ctx, |ui| {
@@ -156,6 +164,9 @@ impl PlayerScreen {
                             let label = if playback.paused { "Play" } else { "Pause" };
                             if ui.button(label).clicked() {
                                 core.send(Command::SetPaused(!playback.paused));
+                            }
+                            if state_party.is_none() && ui.button("Start watch party").clicked() {
+                                core.send(Command::StartParty);
                             }
                             self.track_menus(ui, playback, video);
                             self.seek_slider(ui, playback, core);
@@ -207,6 +218,30 @@ impl PlayerScreen {
         }
         ui.label(format!("{} / {}", clock(position), clock(duration)));
     }
+}
+
+/// While in a **watch party**: who is in it, and the way out. Always shown, as it is not a
+/// control the person wants hidden.
+fn party_panel(ctx: &egui::Context, state: &State, core: &Core) {
+    let Some(party) = &state.party else {
+        return;
+    };
+    egui::Area::new(egui::Id::unique("party-panel"))
+        .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(170))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Watch party").strong());
+                    for member in &party.members {
+                        ui.label(member);
+                    }
+                    if ui.button("Leave").clicked() {
+                        core.send(Command::LeaveParty);
+                    }
+                });
+        });
 }
 
 /// What a track menu did this frame.

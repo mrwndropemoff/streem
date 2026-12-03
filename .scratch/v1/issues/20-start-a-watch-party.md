@@ -103,8 +103,8 @@ Joining (ticket 21), synced controls (ticket 22), chat, invites, parties across 
 
 ## Acceptance checks
 
-- [ ] `cargo test -p streem-core` passes, including tests of `party.rs` that: `StartParty` without playback does nothing; with playback it produces a presence payload with a `party` block copied from `Playback`; the payload, serialised, contains neither the stream link nor the Real-Debrid key; a presence snapshot with two other devices sharing a `party_id` yields one `PartySummary` with both names; the device's own party is in `State.party` and not in `State.parties`; a device leaving presence removes it from the member list; the last member leaving removes the party; `StopPlayback`, `SwitchProfile` and starting another video each clear the party.
-- [ ] One test starts a local websocket server with `tokio-tungstenite`, points `realtime.rs` at it, and asserts: the join message has the topic `realtime:account:{id}`, `private` set to true and an access token; a heartbeat follows; after the server drops the connection the client reconnects and joins again.
+- [x] `cargo test -p streem-core` passes, including tests of `party.rs` that: `StartParty` without playback does nothing; with playback it produces a presence payload with a `party` block copied from `Playback`; the payload, serialised, contains neither the stream link nor the Real-Debrid key; a presence snapshot with two other devices sharing a `party_id` yields one `PartySummary` with both names; the device's own party is in `State.party` and not in `State.parties`; a device leaving presence removes it from the member list; the last member leaving removes the party; `StopPlayback`, `SwitchProfile` and starting another video each clear the party.
+- [x] One test starts a local websocket server with `tokio-tungstenite`, points `realtime.rs` at it, and asserts: the join message has the topic `realtime:account:{id}`, `private` set to true and an access token; a heartbeat follows; after the server drops the connection the client reconnects and joins again.
 - [ ] `cargo run -p streem-desktop` twice with two `STREEM_DATA_DIR` values, same **account**, two different **profiles**: start a **watch party** in one; the other's home screen shows the banner within a few seconds; leaving or closing the first copy removes it.
 
 ## Rules
@@ -118,3 +118,7 @@ Joining (ticket 21), synced controls (ticket 22), chat, invites, parties across 
 - When done, tick the boxes and add a line under `## Comments` saying what you verified and how.
 
 ## Comments
+
+**Human step:** run `supabase/migrations/0002_realtime.sql` in the Supabase SQL editor. The manual two-copy check (third box) needs it, and has not been run: it needs a live project and two windows.
+
+Verified: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass. The rules are tested in `party.rs`; the websocket client in `realtime.rs` (join topic, `private`, token, heartbeat, rejoin after a drop, and the presence roster); and `tests/party.rs` drives `Core` against a local server that speaks Auth and Realtime. The policy SQL and the message shapes follow the ticket's summary and are not checked against a live Realtime server.

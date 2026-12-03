@@ -187,6 +187,29 @@ impl Store {
         Ok(other)
     }
 
+    /// This device's id: a uuid made the first time it is asked for, then kept. It belongs to
+    /// the device, not to an **account**, so it survives signing out.
+    pub fn device_id(&self) -> Result<String, StoreError> {
+        let connection = self.lock();
+        let stored: Option<String> = connection
+            .query_row(
+                "SELECT value FROM local_state WHERE key = 'device_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(id) = stored {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        connection.execute(
+            "INSERT INTO local_state (key, value) VALUES ('device_id', ?1)",
+            params![id],
+        )?;
+        Ok(id)
+    }
+
     fn account_id(&self) -> String {
         self.account_id
             .lock()
@@ -731,6 +754,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn the_device_id_is_made_once_and_survives_another_account() {
+        let (dir, store) = open();
+        let id = store.device_id().unwrap();
+        store.switch_account("user-a").unwrap();
+        store.switch_account("user-b").unwrap();
+        assert_eq!(store.device_id().unwrap(), id);
+        assert_eq!(Store::open(dir.path()).unwrap().device_id().unwrap(), id);
     }
 
     fn flags(store: &Store, url: &str) -> (i64, i64) {

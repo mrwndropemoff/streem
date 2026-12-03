@@ -1,6 +1,7 @@
 //! The hosted sync backend (Supabase): where it is, signing in to it, and syncing with it.
 
 pub(crate) mod auth;
+pub(crate) mod realtime;
 pub(crate) mod rest;
 pub(crate) mod sync;
 

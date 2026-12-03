@@ -21,10 +21,12 @@ use crate::addon::types::{
 use crate::addon::url::{has_placeholder, templatize};
 use crate::backend::BackendConfig;
 use crate::backend::auth::{self, Account, Auth, TokenError};
+use crate::backend::realtime::{Link, Timing};
 use crate::backend::rest::Rest;
 use crate::backend::sync;
 use crate::history;
 use crate::library;
+use crate::party::{self, Party};
 use crate::playback::{self, Links, Reported};
 use crate::posters::{self, Poster, PosterCache};
 use crate::profiles;
@@ -96,6 +98,13 @@ pub(crate) enum Message {
     },
     /// A sync pass is due: its timer ran out. Sent by the task's own timers, not by the UI.
     SyncDue,
+    /// The devices in the channel changed: everything they announce, this device's own
+    /// included, or nothing when the channel cannot be reached. Ignored when `generation` is not
+    /// the latest connection's.
+    Presence {
+        generation: u64,
+        devices: Vec<serde_json::Value>,
+    },
     /// A sync pass finished. Its result is ignored when `generation` is not the latest one of
     /// the sign-in state, which means the person signed in, up or out since it started.
     Synced {
@@ -288,7 +297,20 @@ impl App {
         let store = open_store(self.data_dir.clone()).await;
         let worker = tokio::spawn(store_worker(store.clone(), job_inbox, self.sender.clone()));
         let client = http_client();
+        // Made once and kept; a device whose storage cannot be opened is a new one each run.
+        let device_id = match &store {
+            Ok(store) => {
+                let store = store.clone();
+                tokio::task::spawn_blocking(move || store.device_id())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let config = self.backend.take();
+        let realtime = config.clone();
         let auth = config
             .clone()
             .map(|config| Arc::new(Auth::new(client.clone(), config, &self.data_dir)));
@@ -370,6 +392,12 @@ impl App {
         let mut languages_set = false;
         // The **addons** of the **account** signed in were pulled once.
         let mut addons_pulled = false;
+        // The **watch party** rules, and the websocket to the other devices of the **account**
+        // with the **account** it is open for. Kept while someone is signed in and a **profile**
+        // is in use.
+        let mut party = Party::new(device_id.clone());
+        let mut link: Option<(String, Link)> = None;
+        let mut link_generation = 0;
 
         loop {
             // The future is built even when the branch is off, so it needs some instant.
@@ -551,6 +579,16 @@ impl App {
                 Message::Subtitles { generation, tracks } => {
                     if generation == playback_generation {
                         playback::add_subtitles(&mut state, tracks);
+                    }
+                }
+                Message::Command(Command::StartParty) => party.start(&state, playback_generation),
+                Message::Command(Command::LeaveParty) => party.leave(),
+                Message::Presence {
+                    generation,
+                    devices,
+                } => {
+                    if generation == link_generation {
+                        party.snapshot(devices);
                     }
                 }
                 Message::Command(Command::SetPaused(paused)) => {
@@ -1058,6 +1096,49 @@ impl App {
                     let _ = jobs.send(StoreJob::History { profile, job });
                 }
             }
+
+            // The **watch party** ends with what it was about, and the websocket follows who is
+            // signed in and which **profile** is in use.
+            party.follow(&state, playback_generation);
+            let wanted = current_account
+                .clone()
+                .filter(|_| state.active_profile.is_some());
+            if link.as_ref().map(|(account, _)| account) != wanted.as_ref() {
+                if link.take().is_some() {
+                    link_generation += 1;
+                    party.snapshot(Vec::new());
+                }
+                if let (Some(account), Some(config), Some(auth), Some(own)) =
+                    (wanted, &realtime, &auth, party.presence(&state))
+                {
+                    link_generation += 1;
+                    let generation = link_generation;
+                    let sender = self.sender.clone();
+                    let auth = auth.clone();
+                    let started = Link::start(
+                        config,
+                        &account,
+                        &device_id,
+                        party::announcement(&own),
+                        Timing::LIVE,
+                        move || {
+                            let auth = auth.clone();
+                            async move { auth.access_token().await.ok() }
+                        },
+                        move |devices| {
+                            let _ = sender.send(Message::Presence {
+                                generation,
+                                devices,
+                            });
+                        },
+                    );
+                    link = Some((account, started));
+                }
+            }
+            if let (Some((_, link)), Some(own)) = (&link, party.presence(&state)) {
+                link.announce(party::announcement(&own));
+            }
+            party.apply(&mut state);
 
             if let Some(changed) = key_saved {
                 mark_skipped(&mut state.addons, &state.settings);

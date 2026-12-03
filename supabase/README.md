@@ -4,6 +4,8 @@ The sync schema and access rules for the hosted project (see `docs/adr/0001-host
 
 **Apply the migration:** open the project's SQL editor, paste the whole of `migrations/0001_init.sql` and run it. Running it again is safe.
 
+**Watch parties:** then do the same with `migrations/0002_realtime.sql`. It lets each account use only its own Realtime channel, `account:<account id>`.
+
 **Give the build the project's address:** copy `.cargo/config.example.toml` to `.cargo/config.toml` and fill in the Project URL and the public key. That file is gitignored, so each checkout needs its own copy.
 
 **Check the access rules:** with "Confirm email" turned off, run
