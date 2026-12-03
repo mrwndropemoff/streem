@@ -27,20 +27,47 @@ pub(crate) struct SyncTable {
     pub(crate) columns: &'static [(&'static str, Kind)],
 }
 
-pub(crate) const SYNC_TABLES: &[SyncTable] = &[SyncTable {
-    name: "profiles",
-    key: &["id"],
-    columns: &[
-        ("id", Kind::Text),
-        ("account_id", Kind::Text),
-        ("name", Kind::Text),
-        ("real_debrid_key", Kind::Text),
-        ("audio_lang", Kind::Text),
-        ("subtitle_lang", Kind::Text),
-        ("updated_at", Kind::Integer),
-        ("deleted", Kind::Bool),
-    ],
-}];
+pub(crate) const SYNC_TABLES: &[SyncTable] = &[
+    SyncTable {
+        name: "profiles",
+        key: &["id"],
+        columns: &[
+            ("id", Kind::Text),
+            ("account_id", Kind::Text),
+            ("name", Kind::Text),
+            ("real_debrid_key", Kind::Text),
+            ("audio_lang", Kind::Text),
+            ("subtitle_lang", Kind::Text),
+            ("updated_at", Kind::Integer),
+            ("deleted", Kind::Bool),
+        ],
+    },
+    // The `url` is the template with `{real_debrid_key}`, never the resolved URL.
+    SyncTable {
+        name: "addons",
+        key: &["account_id", "url"],
+        columns: &[
+            ("account_id", Kind::Text),
+            ("url", Kind::Text),
+            ("position", Kind::Integer),
+            ("manifest_json", Kind::Text),
+            ("updated_at", Kind::Integer),
+            ("deleted", Kind::Bool),
+        ],
+    },
+    // shortcut: account settings sync as one row, split per setting if simultaneous edits get lost
+    SyncTable {
+        name: "account_settings",
+        key: &["account_id"],
+        columns: &[
+            ("account_id", Kind::Text),
+            ("real_debrid_key", Kind::Text),
+            ("audio_lang", Kind::Text),
+            ("subtitle_lang", Kind::Text),
+            ("updated_at", Kind::Integer),
+        ],
+    },
+];
 
 /// A row as it travels: a JSON object.
 pub(crate) type Row = Map<String, Value>;
@@ -52,6 +79,8 @@ pub(crate) struct Outcome {
     pub(crate) offline: Option<bool>,
     /// The tables whose local rows were changed by the pull.
     pub(crate) changed: Vec<&'static str>,
+    /// The tables that were pushed and pulled without a failure.
+    pub(crate) pulled: Vec<&'static str>,
     /// The server refused the saved session.
     pub(crate) rejected: bool,
 }
@@ -63,6 +92,7 @@ pub(crate) async fn run_pass(rest: &Rest, store: &Store, account_id: &str) -> Ou
         match sync_table(rest, store, account_id, table).await {
             Ok(changed) => {
                 outcome.offline = Some(false);
+                outcome.pulled.push(table.name);
                 if changed {
                     outcome.changed.push(table.name);
                 }

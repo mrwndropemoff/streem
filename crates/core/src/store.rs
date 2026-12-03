@@ -81,6 +81,9 @@ const MIGRATIONS: &[&str] = &[
         table_name TEXT PRIMARY KEY,
         cursor     TEXT
     )",
+    // 6: `account_settings` has one row per **account**, keyed by the signed-in user id, so the
+    // row of the local **account** goes. The columns already match the remote ones.
+    "DELETE FROM account_settings WHERE account_id = 'local'",
 ];
 
 /// The tables holding an **account**'s data, emptied when another **account** signs in.
@@ -211,7 +214,7 @@ impl Store {
                                  ELSE addons.position END,
                  manifest_json = CASE WHEN excluded.manifest_json = '' THEN addons.manifest_json
                                       ELSE excluded.manifest_json END,
-                 updated_at = excluded.updated_at,
+                 updated_at = MAX(excluded.updated_at, addons.updated_at + 1),
                  deleted = 0,
                  dirty = 1",
             params![self.account_id(), url, manifest_json, now_millis()],
@@ -246,7 +249,7 @@ impl Store {
              VALUES (?1, ?2, ?3, 1)
              ON CONFLICT (account_id) DO UPDATE SET
                  real_debrid_key = excluded.real_debrid_key,
-                 updated_at = excluded.updated_at,
+                 updated_at = MAX(excluded.updated_at, account_settings.updated_at + 1),
                  dirty = 1",
             params![self.account_id(), key, now_millis()],
         )?;
@@ -266,7 +269,7 @@ impl Store {
              ON CONFLICT (account_id) DO UPDATE SET
                  audio_lang = excluded.audio_lang,
                  subtitle_lang = excluded.subtitle_lang,
-                 updated_at = excluded.updated_at,
+                 updated_at = MAX(excluded.updated_at, account_settings.updated_at + 1),
                  dirty = 1",
             params![self.account_id(), audio, subtitle, now_millis()],
         )?;
@@ -276,7 +279,7 @@ impl Store {
     /// Marks an **addon** as removed. The row stays so sync can tell other devices.
     pub fn remove_addon(&self, url: &str) -> Result<(), StoreError> {
         self.lock().execute(
-            "UPDATE addons SET deleted = 1, dirty = 1, updated_at = ?3
+            "UPDATE addons SET deleted = 1, dirty = 1, updated_at = MAX(?3, updated_at + 1)
              WHERE account_id = ?1 AND url = ?2",
             params![self.account_id(), url, now_millis()],
         )?;

@@ -103,6 +103,8 @@ pub(crate) enum Message {
         offline: Option<bool>,
         /// The synced tables whose local rows the pull changed.
         changed: Vec<&'static str>,
+        /// The synced tables that were pushed and pulled without a failure.
+        pulled: Vec<&'static str>,
     },
 }
 
@@ -137,6 +139,8 @@ pub(crate) enum StoreOutput {
     Library(Vec<LibraryItem>),
     /// After loading at startup.
     SettingsLoaded(Settings),
+    /// After a pull changed the settings: what the store holds now.
+    SettingsPulled(Settings),
     /// After saving a setting. `State` already shows it.
     SettingsSaved,
     /// Every later job reads and writes the rows of the **account** signed in. On an error
@@ -150,8 +154,9 @@ pub(crate) enum StoreOutput {
 pub(crate) struct AddonList {
     /// `skipped_reason` is not set yet; the task sets it from its own settings.
     addons: Vec<InstalledAddon>,
-    /// Set by the load at startup.
-    loaded_at_startup: bool,
+    /// Set by every load: at startup, or after a pull changed the **addons**. Not set after an
+    /// install or a removal.
+    loaded: bool,
     /// The catalogs the home screen can show, from the saved manifests.
     catalogs: Vec<CatalogSource>,
     /// The catalogs a search asks, from the saved manifests.
@@ -159,7 +164,8 @@ pub(crate) struct AddonList {
     /// The saved manifests, by **addon** URL, in **addon** order. Used to pick who answers a
     /// meta request. An **addon** whose manifest was never fetched is not here.
     manifests: Vec<(String, Manifest)>,
-    /// Set by the first load only: the data directory had no **addon** rows at all.
+    /// Set by a load that was asked to look: the data directory has no **addon** rows at all,
+    /// removed ones included.
     first_launch: bool,
 }
 
@@ -172,7 +178,11 @@ struct CatalogSource {
 }
 
 enum StoreJob {
-    Load,
+    /// Reads the **addons**. With `check_first_launch` it also finds out whether there are no
+    /// **addon** rows at all.
+    Load {
+        check_first_launch: bool,
+    },
     /// An empty manifest saves an **addon** whose manifest cannot be fetched until a
     /// Real-Debrid key is saved.
     Upsert {
@@ -207,6 +217,8 @@ enum ProfileJob {
 
 enum SettingsJob {
     Load,
+    /// Like `Load`, after a pull: it replaces the settings in `State` whatever was set before.
+    Reload,
     SaveRealDebridKey(Option<String>),
     SaveLanguages {
         audio: Option<String>,
@@ -259,7 +271,8 @@ impl App {
             tokio::time::interval_at(tokio::time::Instant::now() + SYNC_INTERVAL, SYNC_INTERVAL);
         sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         match &auth {
-            None => load_account(&jobs),
+            // With no sync backend there is nothing to pull, so the startup load looks.
+            None => load_account(&jobs, true),
             Some(auth) => {
                 let auth = auth.clone();
                 spawn_auth(&self.sender, auth_generation, async move {
@@ -307,6 +320,8 @@ impl App {
         // the saved value it brings is then older and is not used.
         let mut key_set = false;
         let mut languages_set = false;
+        // The **addons** of the **account** signed in were pulled once.
+        let mut addons_pulled = false;
 
         loop {
             // The future is built even when the branch is off, so it needs some instant.
@@ -590,6 +605,7 @@ impl App {
                     generation,
                     offline,
                     changed,
+                    pulled,
                 } => {
                     sync_running = false;
                     if generation == auth_generation {
@@ -599,6 +615,19 @@ impl App {
                     // open, and the answer is dropped when no one is signed in.
                     if changed.contains(&"profiles") {
                         let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
+                    }
+                    if changed.contains(&"account_settings") {
+                        let _ = jobs.send(StoreJob::Settings(SettingsJob::Reload));
+                    }
+                    // The first pull of the **addons** of this **account** also finds out
+                    // whether it has none at all, and so gets the default ones.
+                    let first_pull = generation == auth_generation
+                        && !addons_pulled
+                        && pulled.contains(&"addons");
+                    addons_pulled |= first_pull;
+                    if first_pull || changed.contains(&"addons") {
+                        let check_first_launch = first_pull;
+                        let _ = jobs.send(StoreJob::Load { check_first_launch });
                     }
                 }
                 Message::Command(
@@ -628,7 +657,7 @@ impl App {
                             state.settings.audio_lang = audio.clone();
                             state.settings.subtitle_lang = subtitle.clone();
                         }
-                        SettingsJob::Load => {}
+                        SettingsJob::Load | SettingsJob::Reload => {}
                     }
                     let _ = jobs.send(StoreJob::Settings(job));
                 }
@@ -659,7 +688,18 @@ impl App {
                     }
                     mark_skipped(&mut state.addons, &state.settings);
                 }
-                Message::Stored(Ok(StoreOutput::SettingsSaved)) => {}
+                Message::Stored(Ok(StoreOutput::SettingsPulled(saved))) => {
+                    // shortcut: a change made between the pull and this answer is shown until the
+                    // next restart as the pulled value, fix with a count of saves still queued
+                    let key_changed = state.settings.key() != saved.key();
+                    state.settings = saved;
+                    if key_changed {
+                        key_saved = Some(true);
+                    }
+                }
+                Message::Stored(Ok(StoreOutput::SettingsSaved)) => {
+                    sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
+                }
                 Message::Stored(Ok(StoreOutput::AccountSwitched(switched))) => {
                     switches_pending -= 1;
                     if switched.is_ok() {
@@ -773,8 +813,12 @@ impl App {
                 Message::Stored(Ok(StoreOutput::Addons(output))) => {
                     state.addons = output.addons;
                     mark_skipped(&mut state.addons, &state.settings);
-                    first_load = output.loaded_at_startup;
-                    // Every **addon** job is a startup load, an install or a removal.
+                    first_load = output.loaded;
+                    if !output.loaded {
+                        // An install or a removal.
+                        sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
+                    }
+                    // Every **addon** job is a load, an install or a removal.
                     catalogs = output.catalogs;
                     search_catalogs = output.search_catalogs;
                     manifests = output.manifests;
@@ -813,6 +857,7 @@ impl App {
             }
             if forget_account {
                 current_account = None;
+                addons_pulled = false;
                 sync_wanted = false;
                 sync_at = None;
             }
@@ -820,7 +865,8 @@ impl App {
                 current_account = Some(account_id.clone());
                 switches_pending += 1;
                 let _ = jobs.send(StoreJob::SwitchAccount { account_id });
-                load_account(&jobs);
+                // Which **addons** the **account** has is known after the first pull.
+                load_account(&jobs, false);
             }
 
             if let Some(changed) = key_saved {
@@ -966,10 +1012,10 @@ impl App {
 
 /// Queues the loads of the **account**'s settings, **addons** and library. Settings first, so
 /// the **addons** are listed knowing which ones need a key. The **addon** load also finds out
-/// whether the **account** has no **addon** rows at all, and so gets the default ones.
-fn load_account(jobs: &mpsc::UnboundedSender<StoreJob>) {
+/// whether the **account** has no **addon** rows at all, and so gets the default ones, when asked.
+fn load_account(jobs: &mpsc::UnboundedSender<StoreJob>, check_first_launch: bool) {
     let _ = jobs.send(StoreJob::Settings(SettingsJob::Load));
-    let _ = jobs.send(StoreJob::Load);
+    let _ = jobs.send(StoreJob::Load { check_first_launch });
     let _ = jobs.send(StoreJob::Library(LibraryJob::Load));
     let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
 }
@@ -1026,6 +1072,7 @@ fn spawn_sync(
             generation,
             offline: outcome.offline,
             changed: outcome.changed,
+            pulled: outcome.pulled,
         });
     });
 }
@@ -1395,6 +1442,7 @@ fn run_profile_job(store: &Store, job: ProfileJob) -> Result<StoreOutput, StoreE
 fn run_settings_job(store: &Store, job: SettingsJob) -> Result<StoreOutput, StoreError> {
     match job {
         SettingsJob::Load => return Ok(StoreOutput::SettingsLoaded(store.load_settings()?)),
+        SettingsJob::Reload => return Ok(StoreOutput::SettingsPulled(store.load_settings()?)),
         SettingsJob::SaveRealDebridKey(key) => store.save_real_debrid_key(key.as_deref())?,
         SettingsJob::SaveLanguages { audio, subtitle } => {
             store.save_languages(audio.as_deref(), subtitle.as_deref())?;
@@ -1405,11 +1453,11 @@ fn run_settings_job(store: &Store, job: SettingsJob) -> Result<StoreOutput, Stor
 
 fn run_job(store: &Store, job: StoreJob) -> Result<StoreOutput, StoreError> {
     let mut first_launch = false;
-    let mut loaded_at_startup = false;
+    let mut loaded = false;
     match job {
-        StoreJob::Load => {
-            first_launch = store.has_no_addon_rows()?;
-            loaded_at_startup = true;
+        StoreJob::Load { check_first_launch } => {
+            first_launch = check_first_launch && store.has_no_addon_rows()?;
+            loaded = true;
         }
         StoreJob::Upsert { url, manifest_json } => store.upsert_addon(&url, &manifest_json)?,
         StoreJob::Remove { url } => store.remove_addon(&url)?,
@@ -1454,7 +1502,7 @@ fn run_job(store: &Store, job: StoreJob) -> Result<StoreOutput, StoreError> {
     }
     Ok(StoreOutput::Addons(AddonList {
         addons,
-        loaded_at_startup,
+        loaded,
         catalogs,
         search_catalogs,
         manifests,

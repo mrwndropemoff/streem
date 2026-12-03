@@ -547,3 +547,299 @@ async fn a_profile_created_on_one_device_reaches_another_signed_in_to_the_accoun
     sign_in(&other).await;
     wait_for(&other, "Ana on the other device", |s| names(s) == ["Ana"]).await;
 }
+
+// The `addons` and `account_settings` tables.
+
+const MANIFEST: &str = r#"{"id": "org.example.one", "version": "1.0.0", "name": "Example One",
+    "types": ["movie"], "resources": ["catalog"], "catalogs": []}"#;
+
+/// Everything the `addons` and `account_settings` tables of a server answer and receive.
+struct Tables {
+    addons: Remote,
+    settings: Remote,
+}
+
+async fn table_requests(server: &MockServer, http_method: &str, table: &str) -> Vec<Request> {
+    let all = server.received_requests().await.unwrap_or_default();
+    let endpoint = format!("/rest/v1/{table}");
+    all.into_iter()
+        .filter(|r| r.method.as_str() == http_method && r.url.path() == endpoint)
+        .collect()
+}
+
+async fn wait_for_table(server: &MockServer, http_method: &str, table: &str, count: usize) {
+    for _ in 0..300 {
+        if table_requests(server, http_method, table).await.len() >= count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {count} {http_method} requests to {table}");
+}
+
+/// Auth, the three tables, and an **addon** at each of the given paths.
+async fn mount_all(server: &MockServer, manifests: &[&str]) -> Tables {
+    mount(server, &Remote::default(), Duration::ZERO).await;
+    let tables = Tables {
+        addons: Remote::default(),
+        settings: Remote::default(),
+    };
+    for (name, remote) in [
+        ("addons", &tables.addons),
+        ("account_settings", &tables.settings),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/v1/{name}")))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/v1/{name}")))
+            .respond_with(remote.clone())
+            .mount(server)
+            .await;
+    }
+    for manifest in manifests {
+        Mock::given(method("GET"))
+            .and(path(*manifest))
+            .respond_with(ResponseTemplate::new(200).set_body_string(MANIFEST))
+            .mount(server)
+            .await;
+    }
+    tables
+}
+
+/// Signed in after the first pass of the three tables, with these **addons** as defaults.
+async fn signed_in_with(
+    manifests: &[&str],
+    defaults: Vec<String>,
+    addons: Vec<Value>,
+) -> (MockServer, Tables, tempfile::TempDir, Core) {
+    let server = MockServer::start().await;
+    let tables = mount_all(&server, manifests).await;
+    tables.addons.set(addons);
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::start_with_options(
+        dir.path().to_path_buf(),
+        Some(backend(&server)),
+        || {},
+        defaults,
+    );
+    sign_in(&core).await;
+    wait_for_table(&server, "GET", "account_settings", 1).await;
+    (server, tables, dir, core)
+}
+
+fn addon_row(url: &str, deleted: bool, updated_at: i64, server_time: &str) -> Value {
+    json!({
+        "account_id": ACCOUNT, "url": url, "position": 0, "manifest_json": MANIFEST,
+        "deleted": deleted, "updated_at": updated_at, "server_updated_at": server_time,
+    })
+}
+
+fn settings_row(key: &str, updated_at: i64, server_time: &str) -> Value {
+    json!({
+        "account_id": ACCOUNT, "real_debrid_key": key, "audio_lang": "fra",
+        "subtitle_lang": null, "updated_at": updated_at, "server_updated_at": server_time,
+    })
+}
+
+async fn sync_tables(server: &MockServer, core: &Core) {
+    let pulls = table_requests(server, "GET", "account_settings")
+        .await
+        .len();
+    core.send(Command::SyncNow);
+    wait_for_table(server, "GET", "account_settings", pulls + 1).await;
+}
+
+#[tokio::test]
+async fn installing_an_addon_pushes_a_row_with_the_composite_conflict_key() {
+    let (server, _tables, _dir, core) = signed_in_with(&["/a/manifest.json"], vec![], vec![]).await;
+    let url = format!("{}/a/manifest.json", server.uri());
+    core.send(Command::InstallAddon { url: url.clone() });
+    wait_for(&core, "the addon", |s| s.addons.len() == 1).await;
+
+    wait_for_table(&server, "POST", "addons", 1).await;
+    let post = &table_requests(&server, "POST", "addons").await[0];
+    let conflict: Vec<_> = post
+        .url
+        .query_pairs()
+        .filter(|(k, _)| k == "on_conflict")
+        .collect();
+    assert_eq!(conflict[0].1, "account_id,url");
+    let row = body(post).remove(0);
+    assert_eq!(row["account_id"], ACCOUNT);
+    assert_eq!(row["url"], url);
+    assert_eq!(row["deleted"], false);
+    assert_eq!(row["position"], 0);
+    assert!(
+        row["manifest_json"]
+            .as_str()
+            .unwrap()
+            .contains("org.example.one")
+    );
+    assert!(!row.as_object().unwrap().contains_key("dirty"));
+}
+
+#[tokio::test]
+async fn a_pulled_addon_appears_without_a_request_to_it_and_a_deleted_one_goes() {
+    let url = "http://127.0.0.1:9/other/manifest.json";
+    let (server, tables, _dir, core) = signed_in_with(
+        &[],
+        vec![],
+        vec![addon_row(url, false, 5, "2026-01-01T00:00:00+00:00")],
+    )
+    .await;
+    let state = wait_for(&core, "the pulled addon", |s| s.addons.len() == 1).await;
+    assert_eq!(state.addons[0].url, url);
+    assert_eq!(state.addons[0].name, "Example One");
+    // A pulled row is not pushed back.
+    sync_tables(&server, &core).await;
+    assert!(table_requests(&server, "POST", "addons").await.is_empty());
+
+    tables.addons.set(vec![addon_row(
+        url,
+        true,
+        9_000_000_000_000,
+        "2026-01-02T00:00:00+00:00",
+    )]);
+    sync_tables(&server, &core).await;
+    wait_for(&core, "the addon gone", |s| s.addons.is_empty()).await;
+}
+
+#[tokio::test]
+async fn removing_an_addon_pushes_it_as_deleted() {
+    let (server, _tables, _dir, core) = signed_in_with(&["/a/manifest.json"], vec![], vec![]).await;
+    let url = format!("{}/a/manifest.json", server.uri());
+    core.send(Command::InstallAddon { url: url.clone() });
+    wait_for(&core, "the addon", |s| s.addons.len() == 1).await;
+    wait_for_table(&server, "POST", "addons", 1).await;
+    core.send(Command::RemoveAddon { url });
+    wait_for(&core, "no addon", |s| s.addons.is_empty()).await;
+
+    wait_for_table(&server, "POST", "addons", 2).await;
+    let post = &table_requests(&server, "POST", "addons").await[1];
+    assert_eq!(body(post)[0]["deleted"], true);
+}
+
+#[tokio::test]
+async fn saving_the_key_pushes_account_settings() {
+    let (server, _tables, _dir, core) = signed_in_with(&[], vec![], vec![]).await;
+    core.send(Command::SetRealDebridKey(Some("abc".into())));
+
+    wait_for_table(&server, "POST", "account_settings", 1).await;
+    let post = &table_requests(&server, "POST", "account_settings").await[0];
+    let conflict: Vec<_> = post
+        .url
+        .query_pairs()
+        .filter(|(k, _)| k == "on_conflict")
+        .collect();
+    assert_eq!(conflict[0].1, "account_id");
+    let row = body(post).remove(0);
+    assert_eq!(row["account_id"], ACCOUNT);
+    assert_eq!(row["real_debrid_key"], "abc");
+}
+
+#[tokio::test]
+async fn a_pulled_key_updates_the_settings_and_wakes_a_placeholder_addon() {
+    let (server, tables, _dir, core) =
+        signed_in_with(&["/abc/manifest.json"], vec![], vec![]).await;
+    let template = format!("{}/{{real_debrid_key}}/manifest.json", server.uri());
+    core.send(Command::InstallAddon {
+        url: template.clone(),
+    });
+    let state = wait_for(&core, "a skipped addon", |s| {
+        s.addons.len() == 1 && s.addons[0].skipped_reason.is_some()
+    })
+    .await;
+    assert_eq!(state.addons[0].url, template);
+
+    tables.settings.set(vec![settings_row(
+        "abc",
+        9_000_000_000_000,
+        "2026-01-01T00:00:00+00:00",
+    )]);
+    sync_tables(&server, &core).await;
+    let state = wait_for(&core, "the pulled key", |s| s.settings.key() == Some("abc")).await;
+    assert_eq!(state.settings.audio_lang.as_deref(), Some("fra"));
+    // Its manifest is fetched with the key, and the stored URL still has the placeholder.
+    let state = wait_for(&core, "the addon woken", |s| {
+        s.addons.len() == 1
+            && s.addons[0].skipped_reason.is_none()
+            && s.addons[0].name == "Example One"
+    })
+    .await;
+    assert_eq!(state.addons[0].url, template);
+}
+
+#[tokio::test]
+async fn a_first_pull_with_no_addon_rows_installs_the_default_addon() {
+    let (server, _tables, _dir, core) = {
+        let manifest = "/cinemeta/manifest.json";
+        // The server's address is only known once it runs.
+        let server = MockServer::start().await;
+        let tables = mount_all(&server, &[manifest]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = vec![format!("{}{manifest}", server.uri())];
+        let core = Core::start_with_options(
+            dir.path().to_path_buf(),
+            Some(backend(&server)),
+            || {},
+            defaults,
+        );
+        sign_in(&core).await;
+        (server, tables, dir, core)
+    };
+    wait_for(&core, "the default addon", |s| s.addons.len() == 1).await;
+    wait_for_table(&server, "POST", "addons", 1).await;
+}
+
+#[tokio::test]
+async fn a_first_pull_with_only_a_deleted_default_addon_installs_nothing() {
+    let server = MockServer::start().await;
+    let manifest = "/cinemeta/manifest.json";
+    let tables = mount_all(&server, &[manifest]).await;
+    let url = format!("{}{manifest}", server.uri());
+    tables
+        .addons
+        .set(vec![addon_row(&url, true, 5, "2026-01-01T00:00:00+00:00")]);
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::start_with_options(
+        dir.path().to_path_buf(),
+        Some(backend(&server)),
+        || {},
+        vec![url],
+    );
+    sign_in(&core).await;
+    wait_for_table(&server, "GET", "addons", 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert!(core.state().addons.is_empty());
+    let asked = server.received_requests().await.unwrap();
+    assert!(asked.iter().all(|r| r.url.path() != manifest));
+    assert!(table_requests(&server, "POST", "addons").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_pushed_addon_url_never_holds_the_key() {
+    let (server, _tables, _dir, core) =
+        signed_in_with(&["/SECRET/manifest.json"], vec![], vec![]).await;
+    core.send(Command::SetRealDebridKey(Some("SECRET".into())));
+    // Once as the placeholder, once pasted with the key in it.
+    let template = format!("{}/{{real_debrid_key}}/manifest.json", server.uri());
+    core.send(Command::InstallAddon { url: template });
+    core.send(Command::InstallAddon {
+        url: format!("{}/SECRET/manifest.json", server.uri()),
+    });
+    wait_for(&core, "the addon", |s| s.addons.len() == 1).await;
+    wait_for_table(&server, "POST", "addons", 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    for post in table_requests(&server, "POST", "addons").await {
+        for row in body(&post) {
+            let url = row["url"].as_str().unwrap();
+            assert!(!url.contains("SECRET"), "{url}");
+            assert!(url.contains("{real_debrid_key}"), "{url}");
+        }
+    }
+}

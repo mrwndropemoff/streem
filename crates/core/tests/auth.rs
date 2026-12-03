@@ -510,6 +510,17 @@ async fn the_same_user_signing_in_again_keeps_their_addons() {
 #[tokio::test]
 async fn the_default_addons_are_installed_after_sign_in_not_before() {
     let server = supabase().await;
+    // The defaults wait for the first pull of the **addons**, which finds none.
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/addons"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/addons"))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&server)
+        .await;
     let one = format!("{}/one/manifest.json", server.uri());
     let dir = tempfile::tempdir().unwrap();
     let core = Core::start_with_options(
