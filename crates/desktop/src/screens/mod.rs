@@ -3,6 +3,7 @@ pub mod details;
 pub mod home;
 pub mod library;
 pub mod player;
+pub mod profiles;
 pub mod search;
 pub mod settings;
 pub mod sign_in;
@@ -22,6 +23,16 @@ pub fn notice_banner(ui: &mut egui::Ui, state: &State, core: &Core) {
                 core.send(Command::DismissNotice);
             }
         });
+    });
+}
+
+/// A thin bar at the top of the window, shown while `State.offline` is set.
+pub fn offline_bar(ui: &mut egui::Ui, state: &State) {
+    if !state.offline {
+        return;
+    }
+    egui::Panel::top("offline").show(ui, |ui| {
+        ui.weak("Offline. Changes will sync when the connection returns.");
     });
 }
 

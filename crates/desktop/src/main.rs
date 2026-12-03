@@ -39,6 +39,7 @@ struct App {
     player: screens::player::PlayerScreen,
     settings: screens::settings::SettingsScreen,
     sign_in: screens::sign_in::SignInScreen,
+    profiles: screens::profiles::ProfilesScreen,
     /// `None` when libmpv could not start. Browsing still works; playing a stream then fails.
     video: Option<MpvView>,
     /// `State.playback` was set in the last frame, so the player screen was showing.
@@ -69,6 +70,7 @@ impl App {
             player: Default::default(),
             settings: Default::default(),
             sign_in: Default::default(),
+            profiles: Default::default(),
             video,
             was_playing: false,
         }
@@ -123,6 +125,23 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| self.sign_in.ui(ui, state, &self.core));
     }
 
+    /// The profile picker, shown in place of everything else while no profile is chosen. Like
+    /// the sign-in screen, it puts the screens back to where the app starts.
+    fn show_profiles(&mut self, ui: &mut egui::Ui, state: &State) {
+        self.after_playback(&ui.ctx().clone());
+        if self.screen == Screen::Details {
+            self.leave_details(Screen::Home);
+        }
+        if state.search.is_some() {
+            self.core.send(Command::ClearSearch);
+        }
+        self.screen = Screen::Home;
+        self.search_text.clear();
+        screens::offline_bar(ui, state);
+        screens::notice_banner(ui, state, &self.core);
+        egui::CentralPanel::default().show(ui, |ui| self.profiles.ui(ui, state, &self.core));
+    }
+
     /// Leaves the details screen for `screen` and tells the core the title is closed.
     fn leave_details(&mut self, screen: Screen) {
         self.core.send(Command::CloseTitle);
@@ -162,7 +181,16 @@ impl eframe::App for App {
             self.show_player(ui, &state);
             return;
         }
+        let active = state
+            .active_profile
+            .as_ref()
+            .and_then(|id| state.profiles.iter().find(|profile| profile.id == *id));
+        let Some(active) = active else {
+            self.show_profiles(ui, &state);
+            return;
+        };
         self.after_playback(&ui.ctx().clone());
+        screens::offline_bar(ui, &state);
         screens::notice_banner(ui, &state, &self.core);
         let before = self.screen;
         let mut search_submitted = false;
@@ -173,6 +201,10 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.screen, Screen::Addons, "Addons");
                 ui.selectable_value(&mut self.screen, Screen::Settings, "Settings");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Switch profile").clicked() {
+                        self.core.send(Command::SwitchProfile);
+                    }
+                    ui.label(&active.name);
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.search_text)
                             .hint_text("Search")

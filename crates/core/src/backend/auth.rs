@@ -196,13 +196,25 @@ impl Auth {
     /// `streem-core` gets its token only from here.
     pub(crate) async fn access_token(&self) -> Result<String, TokenError> {
         let mut guard = self.tokens.lock().await;
-        self.valid_token(&mut guard).await
+        self.valid_token(&mut guard, false).await
     }
 
-    /// [`Auth::access_token`], for a caller already holding the lock.
-    async fn valid_token(&self, guard: &mut Option<Tokens>) -> Result<String, TokenError> {
+    /// A new access token even when the one held has time left, for when the server refused it.
+    pub(crate) async fn refreshed_token(&self) -> Result<String, TokenError> {
+        let mut guard = self.tokens.lock().await;
+        self.valid_token(&mut guard, true).await
+    }
+
+    /// [`Auth::access_token`], for a caller already holding the lock. `force` refreshes even
+    /// when the token held has time left.
+    async fn valid_token(
+        &self,
+        guard: &mut Option<Tokens>,
+        force: bool,
+    ) -> Result<String, TokenError> {
         let tokens = guard.as_mut().ok_or(TokenError::SignedOut)?;
-        if let Some((token, expires_at)) = &tokens.access
+        if !force
+            && let Some((token, expires_at)) = &tokens.access
             && expires_at.saturating_duration_since(Instant::now()) >= REFRESH_MARGIN
         {
             return Ok(token.clone());
@@ -250,7 +262,7 @@ impl Auth {
     /// restart.
     pub(crate) async fn sign_out(&self) {
         let mut guard = self.tokens.lock().await;
-        if let Ok(access) = self.valid_token(&mut guard).await {
+        if let Ok(access) = self.valid_token(&mut guard, false).await {
             let _ = self
                 .post("/auth/v1/logout?scope=local", None, Some(&access))
                 .await;

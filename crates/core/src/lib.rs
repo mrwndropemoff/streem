@@ -7,6 +7,7 @@ mod backend;
 mod library;
 mod playback;
 mod posters;
+mod profiles;
 pub mod settings;
 mod store;
 
@@ -112,6 +113,29 @@ pub enum Command {
     },
     /// Signs this device out. Ignored unless [`State::session`] is [`Session::SignedIn`].
     SignOut,
+    /// Creates a **profile** with a fresh id. The name is trimmed and must have 1 to 30
+    /// characters, otherwise a [`Notice`] says so.
+    CreateProfile {
+        name: String,
+    },
+    /// Renames a **profile**, by the same name rule.
+    RenameProfile {
+        id: String,
+        name: String,
+    },
+    /// Deletes a **profile**. When it is the active one, [`State::active_profile`] is cleared.
+    DeleteProfile {
+        id: String,
+    },
+    /// Makes a **profile** in [`State::profiles`] the active one.
+    SelectProfile {
+        id: String,
+    },
+    /// Clears [`State::active_profile`], which takes the person back to the picker.
+    SwitchProfile,
+    /// Runs a sync pass now. `Core` also syncs by itself, after sign-in, every 20 seconds and
+    /// a second after a local change.
+    SyncNow,
 }
 
 // By hand, so that no `{:?}` of a command, in a log or a failed test, can print the key or a
@@ -183,6 +207,22 @@ impl std::fmt::Debug for Command {
                 .field("password", &format_args!("<hidden>"))
                 .finish(),
             Command::SignOut => f.write_str("SignOut"),
+            Command::CreateProfile { name } => {
+                f.debug_struct("CreateProfile").field("name", name).finish()
+            }
+            Command::RenameProfile { id, name } => f
+                .debug_struct("RenameProfile")
+                .field("id", id)
+                .field("name", name)
+                .finish(),
+            Command::DeleteProfile { id } => {
+                f.debug_struct("DeleteProfile").field("id", id).finish()
+            }
+            Command::SelectProfile { id } => {
+                f.debug_struct("SelectProfile").field("id", id).finish()
+            }
+            Command::SwitchProfile => f.write_str("SwitchProfile"),
+            Command::SyncNow => f.write_str("SyncNow"),
         }
     }
 }
@@ -228,6 +268,20 @@ pub struct State {
     /// Loaded from local storage at startup, all unset until then. A settings command changes
     /// them at once; the save follows.
     pub settings: Settings,
+    /// The **profiles** of the **account**, ordered by name. Empty until loaded from local
+    /// storage.
+    pub profiles: Vec<Profile>,
+    /// The **profile** in use, by id. Not remembered between launches.
+    pub active_profile: Option<String>,
+    /// The sync backend could not be reached by the latest request to it.
+    pub offline: bool,
+}
+
+/// One viewer under an **account**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
 }
 
 /// A title in the library: enough to draw its poster and open its details again.

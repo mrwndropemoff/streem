@@ -21,20 +21,27 @@ use crate::addon::types::{
 use crate::addon::url::{has_placeholder, templatize};
 use crate::backend::BackendConfig;
 use crate::backend::auth::{self, Account, Auth, TokenError};
+use crate::backend::rest::Rest;
+use crate::backend::sync;
 use crate::library;
 use crate::playback::{self, Links, Reported};
 use crate::posters::{self, Poster, PosterCache};
+use crate::profiles;
 use crate::settings::{self, Settings};
 use crate::store::{Store, StoreError, StoredAddon};
 use crate::{
-    CatalogRow, Command, Details, InstalledAddon, LibraryItem, Load, Notice, Playback, Search,
-    Session, State, StreamGroup, StreamItem, StreamList, SubtitleTrack,
+    CatalogRow, Command, Details, InstalledAddon, LibraryItem, Load, Notice, Playback, Profile,
+    Search, Session, State, StreamGroup, StreamItem, StreamList, SubtitleTrack,
 };
 
 /// Position-only reports from the player are published at most this often.
 const POSITION_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 /// How long to wait before trying a refresh again after the server could not be reached.
 const REFRESH_RETRY: Duration = Duration::from_secs(30);
+/// A sync pass runs this long after the first of a few local changes.
+const SYNC_DEBOUNCE: Duration = Duration::from_secs(1);
+/// A sync pass runs this often, to hear about changes made on other devices.
+const SYNC_INTERVAL: Duration = Duration::from_secs(20);
 
 /// What the task receives: the UI's commands, and results of work it started.
 pub(crate) enum Message {
@@ -86,6 +93,17 @@ pub(crate) enum Message {
         generation: u64,
         event: AuthEvent,
     },
+    /// A sync pass is due: its timer ran out. Sent by the task's own timers, not by the UI.
+    SyncDue,
+    /// A sync pass finished. Its result is ignored when `generation` is not the latest one of
+    /// the sign-in state, which means the person signed in, up or out since it started.
+    Synced {
+        generation: u64,
+        /// Whether the backend could be reached, if the pass found out.
+        offline: Option<bool>,
+        /// The synced tables whose local rows the pull changed.
+        changed: Vec<&'static str>,
+    },
 }
 
 /// What came of a request to the sync backend's Auth API.
@@ -124,6 +142,8 @@ pub(crate) enum StoreOutput {
     /// Every later job reads and writes the rows of the **account** signed in. On an error
     /// (text for the person) they still read and write the **account**'s before.
     AccountSwitched(Result<(), String>),
+    /// After loading at startup, or any change to a **profile**.
+    Profiles(Vec<Profile>),
 }
 
 /// The **addon** list as saved, after a disk job.
@@ -164,6 +184,7 @@ enum StoreJob {
     },
     Library(LibraryJob),
     Settings(SettingsJob),
+    Profile(ProfileJob),
     /// Reads and writes this **account**'s rows from now on, after deleting every row of
     /// another one.
     SwitchAccount {
@@ -175,6 +196,13 @@ enum LibraryJob {
     Load,
     Add(LibraryItem),
     Remove { meta_id: String },
+}
+
+enum ProfileJob {
+    Load,
+    Create { id: String, name: String },
+    Rename { id: String, name: String },
+    Delete { id: String },
 }
 
 enum SettingsJob {
@@ -204,21 +232,35 @@ pub(crate) struct App {
 impl App {
     pub(crate) async fn run(mut self) {
         let (jobs, job_inbox) = mpsc::unbounded_channel();
-        let worker = tokio::spawn(store_worker(
-            self.data_dir.clone(),
-            job_inbox,
-            self.sender.clone(),
-        ));
+        let store = open_store(self.data_dir.clone()).await;
+        let worker = tokio::spawn(store_worker(store.clone(), job_inbox, self.sender.clone()));
         let client = http_client();
         let auth = self
             .backend
-            .take()
+            .clone()
             .map(|config| Arc::new(Auth::new(client.clone(), config, &self.data_dir)));
+        let rest = match (&auth, self.backend.take()) {
+            (Some(auth), Some(config)) => {
+                Some(Arc::new(Rest::new(client.clone(), config, auth.clone())))
+            }
+            _ => None,
+        };
         // Which sign-in, sign-up or sign-out the running Auth requests belong to.
         let mut auth_generation = 0;
         // **Account** switches queued on the disk worker and not finished yet. Until they are,
         // what the worker reads back belongs to an **account** that is no longer signed in.
         let mut switches_pending = 0;
+        // The **account** signed in, once its rows are open on the disk worker.
+        let mut current_account: Option<String> = None;
+        // A sync pass is running, and must finish before the next one starts.
+        let mut sync_running = false;
+        // A pass is wanted as soon as none is running.
+        let mut sync_wanted = false;
+        // When the pass that follows local changes is due.
+        let mut sync_at: Option<Instant> = None;
+        let mut sync_interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + SYNC_INTERVAL, SYNC_INTERVAL);
+        sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         match &auth {
             None => load_account(&jobs),
             Some(auth) => {
@@ -272,11 +314,16 @@ impl App {
         loop {
             // The future is built even when the branch is off, so it needs some instant.
             let deadline = held_back_until.unwrap_or_else(Instant::now);
+            let sync_deadline = sync_at.unwrap_or_else(Instant::now);
             let message = tokio::select! {
                 message = self.inbox.recv() => message,
                 () = tokio::time::sleep_until(deadline.into()), if held_back_until.is_some() => {
                     Some(Message::PublishHeldBack)
                 }
+                () = tokio::time::sleep_until(sync_deadline.into()), if sync_at.is_some() => {
+                    Some(Message::SyncDue)
+                }
+                _ = sync_interval.tick(), if rest.is_some() => Some(Message::SyncDue),
                 _ = &mut self.shutdown => None,
             };
             let Some(message) = message else { break };
@@ -504,6 +551,57 @@ impl App {
                     let _ = jobs.send(StoreJob::Remove { url });
                 }
                 Message::Command(Command::DismissNotice) => state.notice = None,
+                Message::Command(Command::CreateProfile { name }) => {
+                    match profiles::clean_name(&name) {
+                        Some(name) => {
+                            let id = uuid::Uuid::new_v4().to_string();
+                            let _ = jobs.send(StoreJob::Profile(ProfileJob::Create { id, name }));
+                            sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
+                        }
+                        None => {
+                            let text = profiles::NAME_NOTICE.to_string();
+                            state.notice = Some(notice(&mut next_notice_id, text));
+                        }
+                    }
+                }
+                Message::Command(Command::RenameProfile { id, name }) => {
+                    match profiles::clean_name(&name) {
+                        Some(name) => {
+                            let _ = jobs.send(StoreJob::Profile(ProfileJob::Rename { id, name }));
+                            sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
+                        }
+                        None => {
+                            let text = profiles::NAME_NOTICE.to_string();
+                            state.notice = Some(notice(&mut next_notice_id, text));
+                        }
+                    }
+                }
+                Message::Command(Command::DeleteProfile { id }) => {
+                    let _ = jobs.send(StoreJob::Profile(ProfileJob::Delete { id }));
+                    sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
+                }
+                Message::Command(Command::SelectProfile { id }) => profiles::select(&mut state, id),
+                Message::Command(Command::SwitchProfile) => state.active_profile = None,
+                Message::Stored(Ok(StoreOutput::Profiles(list))) => {
+                    profiles::replace(&mut state, list);
+                }
+                Message::Command(Command::SyncNow) | Message::SyncDue => {
+                    sync_at = None;
+                    sync_wanted = true;
+                }
+                Message::Synced {
+                    generation,
+                    offline,
+                    changed,
+                } => {
+                    sync_running = false;
+                    if generation == auth_generation {
+                        state.offline = offline.unwrap_or(state.offline);
+                        if changed.contains(&"profiles") {
+                            let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
+                        }
+                    }
+                }
                 Message::Command(
                     command @ (Command::AddToLibrary | Command::RemoveFromLibrary { .. }),
                 ) => {
@@ -565,6 +663,9 @@ impl App {
                 Message::Stored(Ok(StoreOutput::SettingsSaved)) => {}
                 Message::Stored(Ok(StoreOutput::AccountSwitched(switched))) => {
                     switches_pending -= 1;
+                    if switched.is_ok() {
+                        sync_wanted = true;
+                    }
                     // Staying signed in would write rows for the **account** before, so the
                     // person is signed out with the reason. A later switch already queued
                     // replaces this one, so its failure no longer matters.
@@ -711,7 +812,13 @@ impl App {
                 key_set = false;
                 languages_set = false;
             }
+            if forget_account {
+                current_account = None;
+                sync_wanted = false;
+                sync_at = None;
+            }
             if let Some(account_id) = open_account {
+                current_account = Some(account_id.clone());
                 switches_pending += 1;
                 let _ = jobs.send(StoreJob::SwitchAccount { account_id });
                 load_account(&jobs);
@@ -800,6 +907,16 @@ impl App {
                     spawn_download(&client, sender, id, addon, Fetch::Refresh, url);
                 }
             }
+            if sync_wanted
+                && !sync_running
+                && switches_pending == 0
+                && matches!(state.session, Session::SignedIn { .. })
+                && let (Some(rest), Ok(store), Some(account_id)) = (&rest, &store, &current_account)
+            {
+                sync_wanted = false;
+                sync_running = true;
+                spawn_sync(rest, store, account_id, &self.sender, auth_generation);
+            }
             if !hold_back {
                 // Whatever was held back goes out now with the rest of the state.
                 held_back_until = None;
@@ -855,6 +972,7 @@ fn load_account(jobs: &mpsc::UnboundedSender<StoreJob>) {
     let _ = jobs.send(StoreJob::Settings(SettingsJob::Load));
     let _ = jobs.send(StoreJob::Load);
     let _ = jobs.send(StoreJob::Library(LibraryJob::Load));
+    let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
 }
 
 /// Commands that read or change an **account**'s data, which need someone signed in.
@@ -884,6 +1002,32 @@ fn spawn_auth(
     tokio::spawn(async move {
         let event = request.await;
         let _ = sender.send(Message::Auth { generation, event });
+    });
+}
+
+/// Runs one sync pass in the background, then reports back.
+fn spawn_sync(
+    rest: &Arc<Rest>,
+    store: &Store,
+    account_id: &str,
+    sender: &mpsc::UnboundedSender<Message>,
+    generation: u64,
+) {
+    let rest = rest.clone();
+    let store = store.clone();
+    let account_id = account_id.to_string();
+    let sender = sender.clone();
+    tokio::spawn(async move {
+        let outcome = sync::run_pass(&rest, &store, &account_id).await;
+        if outcome.rejected {
+            let event = AuthEvent::Refreshed(Err(TokenError::Rejected));
+            let _ = sender.send(Message::Auth { generation, event });
+        }
+        let _ = sender.send(Message::Synced {
+            generation,
+            offline: outcome.offline,
+            changed: outcome.changed,
+        });
     });
 }
 
@@ -1195,19 +1339,21 @@ fn spawn_poster(
     });
 }
 
-/// Runs disk jobs one at a time, each on a blocking thread.
-async fn store_worker(
-    data_dir: PathBuf,
-    mut jobs: mpsc::UnboundedReceiver<StoreJob>,
-    results: mpsc::UnboundedSender<Message>,
-) {
-    let opened = tokio::task::spawn_blocking(move || Store::open(&data_dir)).await;
-    let store: Result<Store, String> = match opened {
+/// Opens the local storage. The error is text for a [`Notice`].
+async fn open_store(data_dir: PathBuf) -> Result<Store, String> {
+    match tokio::task::spawn_blocking(move || Store::open(&data_dir)).await {
         Ok(Ok(store)) => Ok(store),
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => Err(error.to_string()),
-    };
+    }
+}
 
+/// Runs disk jobs one at a time, each on a blocking thread.
+async fn store_worker(
+    store: Result<Store, String>,
+    mut jobs: mpsc::UnboundedReceiver<StoreJob>,
+    results: mpsc::UnboundedSender<Message>,
+) {
     while let Some(job) = jobs.recv().await {
         let result = match &store {
             Ok(store) => {
@@ -1235,6 +1381,17 @@ fn run_library_job(store: &Store, job: LibraryJob) -> Result<StoreOutput, StoreE
     Ok(StoreOutput::Library(store.list_library()?))
 }
 
+/// Writes the **profile** change, if any, then reads all the **profiles** back.
+fn run_profile_job(store: &Store, job: ProfileJob) -> Result<StoreOutput, StoreError> {
+    match job {
+        ProfileJob::Load => {}
+        ProfileJob::Create { id, name } => store.create_profile(&id, &name)?,
+        ProfileJob::Rename { id, name } => store.rename_profile(&id, &name)?,
+        ProfileJob::Delete { id } => store.delete_profile(&id)?,
+    }
+    Ok(StoreOutput::Profiles(store.list_profiles()?))
+}
+
 /// Loads the settings, or saves one change to them.
 fn run_settings_job(store: &Store, job: SettingsJob) -> Result<StoreOutput, StoreError> {
     match job {
@@ -1259,6 +1416,7 @@ fn run_job(store: &Store, job: StoreJob) -> Result<StoreOutput, StoreError> {
         StoreJob::Remove { url } => store.remove_addon(&url)?,
         StoreJob::Library(job) => return run_library_job(store, job),
         StoreJob::Settings(job) => return run_settings_job(store, job),
+        StoreJob::Profile(job) => return run_profile_job(store, job),
         StoreJob::SwitchAccount { account_id } => {
             let switched = store
                 .switch_account(&account_id)

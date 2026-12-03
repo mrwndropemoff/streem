@@ -1,6 +1,8 @@
-//! The hosted sync backend (Supabase): where it is, and signing in to it.
+//! The hosted sync backend (Supabase): where it is, signing in to it, and syncing with it.
 
 pub(crate) mod auth;
+pub(crate) mod rest;
+pub(crate) mod sync;
 
 /// Where the sync backend is, and the public key every request to it carries.
 #[derive(Clone)]

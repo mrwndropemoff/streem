@@ -6,11 +6,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value as Sql;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use serde_json::Value;
 
+use crate::backend::sync::{Kind, Row, SyncTable};
 use crate::settings::Settings;
 
-use crate::LibraryItem;
+use crate::{LibraryItem, Profile};
 
 /// The **account** rows belong to while the sync backend is not configured, and that rows
 /// written before sign-in existed belong to.
@@ -60,10 +63,28 @@ const MIGRATIONS: &[&str] = &[
         key   TEXT PRIMARY KEY,
         value TEXT
     )",
+    // 5: the **profiles** of the **account**, and how far each synced table was pulled.
+    // `deleted`, `dirty` and `updated_at` are used by sync. The other columns are the
+    // remote ones; the last three are the **profile**'s overrides.
+    "CREATE TABLE profiles (
+        id              TEXT PRIMARY KEY,
+        account_id      TEXT    NOT NULL,
+        name            TEXT    NOT NULL,
+        real_debrid_key TEXT,
+        audio_lang      TEXT,
+        subtitle_lang   TEXT,
+        updated_at      INTEGER NOT NULL,
+        deleted         INTEGER NOT NULL DEFAULT 0,
+        dirty           INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE sync_cursor (
+        table_name TEXT PRIMARY KEY,
+        cursor     TEXT
+    )",
 ];
 
 /// The tables holding an **account**'s data, emptied when another **account** signs in.
-const DATA_TABLES: &[&str] = &["addons", "library_items", "account_settings"];
+const DATA_TABLES: &[&str] = &["addons", "library_items", "account_settings", "profiles"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -122,6 +143,8 @@ impl Store {
             for table in DATA_TABLES {
                 transaction.execute(&format!("DELETE FROM {table}"), [])?;
             }
+            // The next **account** pulls everything, not from where this one stopped.
+            transaction.execute("DELETE FROM sync_cursor", [])?;
             transaction.execute(
                 "INSERT INTO local_state (key, value) VALUES ('account_id', ?1)
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -260,6 +283,196 @@ impl Store {
         Ok(())
     }
 
+    /// The **profiles** of the **account**, not deleted, ordered by name.
+    pub fn list_profiles(&self) -> Result<Vec<Profile>, StoreError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT id, name FROM profiles
+             WHERE account_id = ?1 AND deleted = 0 ORDER BY name COLLATE NOCASE, name, id",
+        )?;
+        let rows = statement.query_map(params![self.account_id()], |row| {
+            Ok(Profile {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn create_profile(&self, id: &str, name: &str) -> Result<(), StoreError> {
+        self.lock().execute(
+            "INSERT INTO profiles (id, account_id, name, updated_at, deleted, dirty)
+             VALUES (?1, ?2, ?3, ?4, 0, 1)",
+            params![id, self.account_id(), name, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// A change is always later than the one before it, even within the same millisecond, so
+    /// the server never takes it for a stale write.
+    pub fn rename_profile(&self, id: &str, name: &str) -> Result<(), StoreError> {
+        self.lock().execute(
+            "UPDATE profiles SET name = ?3, dirty = 1, updated_at = MAX(?4, updated_at + 1)
+             WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
+            params![self.account_id(), id, name, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a **profile** as deleted. The row stays so sync can tell other devices.
+    pub fn delete_profile(&self, id: &str) -> Result<(), StoreError> {
+        self.lock().execute(
+            "UPDATE profiles SET deleted = 1, dirty = 1, updated_at = MAX(?3, updated_at + 1)
+             WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
+            params![self.account_id(), id, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// The rows of a synced table changed here and not sent yet, as they travel.
+    pub(crate) fn dirty_rows(&self, table: &SyncTable) -> Result<Vec<Row>, StoreError> {
+        let columns: Vec<&str> = table.columns.iter().map(|(name, _)| *name).collect();
+        let connection = self.lock();
+        let mut statement = connection.prepare(&format!(
+            "SELECT {} FROM {} WHERE dirty = 1",
+            columns.join(", "),
+            table.name
+        ))?;
+        let rows = statement.query_map([], |row| {
+            let mut json = Row::new();
+            for (index, (name, kind)) in table.columns.iter().enumerate() {
+                json.insert((*name).to_string(), to_json(*kind, row.get(index)?));
+            }
+            Ok(json)
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Clears `dirty` on the rows that were sent, but only those whose `updated_at` is still
+    /// the one sent: a row edited since stays dirty.
+    pub(crate) fn mark_clean(&self, table: &SyncTable, sent: &[Row]) -> Result<(), StoreError> {
+        let mut conditions: Vec<String> = table
+            .key
+            .iter()
+            .enumerate()
+            .map(|(index, name)| format!("{name} = ?{}", index + 1))
+            .collect();
+        conditions.push(format!("updated_at = ?{}", table.key.len() + 1));
+        let sql = format!(
+            "UPDATE {} SET dirty = 0 WHERE {}",
+            table.name,
+            conditions.join(" AND ")
+        );
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        for row in sent {
+            let values = table
+                .key
+                .iter()
+                .chain(["updated_at"].iter())
+                .map(|name| from_json(column_kind(table, name), row.get(*name)))
+                .collect::<Option<Vec<_>>>();
+            if let Some(values) = values {
+                transaction.execute(&sql, params_from_iter(values))?;
+            }
+        }
+        Ok(transaction.commit()?)
+    }
+
+    /// Where the pull of a table stopped: the `server_updated_at` of its last row.
+    pub(crate) fn cursor(&self, table: &SyncTable) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT cursor FROM sync_cursor WHERE table_name = ?1",
+                [table.name],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Writes the rows pulled from the server that are new here, or newer than the local row,
+    /// as clean rows, and stores the new cursor with them. Does nothing when `account_id` is
+    /// no longer the **account** of this copy: the pass belongs to one signed out meanwhile.
+    /// Returns whether a local row changed.
+    pub(crate) fn apply_remote(
+        &self,
+        table: &SyncTable,
+        account_id: &str,
+        rows: &[Value],
+        cursor: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if self.account_id() != account_id {
+            return Ok(false);
+        }
+        let names: Vec<&str> = table.columns.iter().map(|(name, _)| *name).collect();
+        let placeholders: Vec<String> = (1..=names.len() + 1).map(|i| format!("?{i}")).collect();
+        let write = format!(
+            "INSERT OR REPLACE INTO {} ({}, dirty) VALUES ({})",
+            table.name,
+            names.join(", "),
+            placeholders.join(", ")
+        );
+        let lookup = format!(
+            "SELECT updated_at FROM {} WHERE {}",
+            table.name,
+            table
+                .key
+                .iter()
+                .enumerate()
+                .map(|(index, name)| format!("{name} = ?{}", index + 1))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        );
+
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let mut changed = false;
+        for row in rows {
+            let Some(row) = row.as_object() else { continue };
+            let values = table
+                .columns
+                .iter()
+                .map(|(name, kind)| from_json(*kind, row.get(*name)))
+                .collect::<Option<Vec<_>>>();
+            let keys = table
+                .key
+                .iter()
+                .map(|name| from_json(column_kind(table, name), row.get(*name)))
+                .collect::<Option<Vec<_>>>();
+            let (Some(mut values), Some(keys), Some(remote_at)) =
+                (values, keys, row.get("updated_at").and_then(Value::as_i64))
+            else {
+                continue;
+            };
+            let local_at: Option<i64> = transaction
+                .query_row(&lookup, params_from_iter(keys), |row| row.get(0))
+                .optional()?;
+            // shortcut: "most recent" compares device clocks, switch to server time if devices with wrong clocks cause lost changes
+            if local_at.is_some_and(|local_at| remote_at <= local_at) {
+                continue;
+            }
+            values.push(Sql::Integer(0));
+            // A row the local table cannot hold must not stop the others.
+            if transaction
+                .execute(&write, params_from_iter(values))
+                .is_ok()
+            {
+                changed = true;
+            }
+        }
+        if let Some(cursor) = cursor {
+            transaction.execute(
+                "INSERT INTO sync_cursor (table_name, cursor) VALUES (?1, ?2)
+                 ON CONFLICT (table_name) DO UPDATE SET cursor = excluded.cursor",
+                params![table.name, cursor],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     /// The titles in the library (not removed ones), most recently added first.
     pub fn list_library(&self) -> Result<Vec<LibraryItem>, StoreError> {
         let connection = self.lock();
@@ -340,6 +553,40 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         transaction.commit()?;
     }
     Ok(())
+}
+
+fn column_kind(table: &SyncTable, name: &str) -> Kind {
+    table
+        .columns
+        .iter()
+        .find(|(column, _)| *column == name)
+        .map_or(Kind::Text, |(_, kind)| *kind)
+}
+
+/// A column as it travels. `Bool` is 0 or 1 here and true or false there.
+fn to_json(kind: Kind, value: Sql) -> Value {
+    match value {
+        Sql::Integer(number) if kind == Kind::Bool => Value::Bool(number != 0),
+        Sql::Integer(number) => number.into(),
+        Sql::Real(number) => number.into(),
+        Sql::Text(text) => text.into(),
+        Sql::Null | Sql::Blob(_) => Value::Null,
+    }
+}
+
+/// A value that travelled, as a column. `None` when it is not the kind the column holds; a
+/// missing value is null.
+fn from_json(kind: Kind, value: Option<&Value>) -> Option<Sql> {
+    let value = match value {
+        None | Some(Value::Null) => return Some(Sql::Null),
+        Some(value) => value,
+    };
+    match kind {
+        Kind::Text => value.as_str().map(|text| Sql::Text(text.to_string())),
+        Kind::Integer => value.as_i64().map(Sql::Integer),
+        Kind::Real => value.as_f64().map(Sql::Real),
+        Kind::Bool => value.as_bool().map(|flag| Sql::Integer(flag.into())),
+    }
 }
 
 /// Milliseconds since 1970.
@@ -649,5 +896,23 @@ mod tests {
             assert_eq!(count(&store, table), 0, "{table}");
         }
         assert!(store.has_no_addon_rows().unwrap());
+    }
+
+    #[test]
+    fn a_pull_for_an_account_no_longer_signed_in_writes_nothing() {
+        use crate::backend::sync::SYNC_TABLES;
+        let (_dir, store) = open();
+        store.switch_account("user-b").unwrap();
+        let row = serde_json::json!({
+            "id": "p1", "account_id": "user-a", "name": "Ana", "deleted": false, "updated_at": 5,
+        });
+
+        let changed = store
+            .apply_remote(&SYNC_TABLES[0], "user-a", &[row], Some("t"))
+            .unwrap();
+
+        assert!(!changed);
+        assert_eq!(count(&store, "profiles"), 0);
+        assert_eq!(store.cursor(&SYNC_TABLES[0]).unwrap(), None);
     }
 }

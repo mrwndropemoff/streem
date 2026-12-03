@@ -104,7 +104,7 @@ Syncing **addons**, settings, history or library (tickets 17 and 18); **override
 
 ## Acceptance checks
 
-- [ ] `cargo test -p streem-core` passes, including tests against a `wiremock` server standing in for Supabase that: creating a **profile** sends one upsert with the headers above and clears `dirty`; a row edited locally while its push is in flight stays dirty; a pulled row that is new appears in `State.profiles`; a pulled row older than the local one is ignored; a pulled row newer than the local one replaces it; a pulled row with `deleted = true` disappears from `State.profiles`; the second pull sends the stored cursor; a connection failure sets `offline` and a later success clears it; a 401 triggers one refresh and one retry; three quick local writes cause one pass; deleting the active **profile** clears `active_profile`; an empty name and a 31-character name are rejected.
+- [x] `cargo test -p streem-core` passes, including tests against a `wiremock` server standing in for Supabase that: creating a **profile** sends one upsert with the headers above and clears `dirty`; a row edited locally while its push is in flight stays dirty; a pulled row that is new appears in `State.profiles`; a pulled row older than the local one is ignored; a pulled row newer than the local one replaces it; a pulled row with `deleted = true` disappears from `State.profiles`; the second pull sends the stored cursor; a connection failure sets `offline` and a later success clears it; a 401 triggers one refresh and one retry; three quick local writes cause one pass; deleting the active **profile** clears `active_profile`; an empty name and a 31-character name are rejected.
 - [ ] `cargo run -p streem-desktop` twice at once with two different `STREEM_DATA_DIR` values, both signed in to the same **account**: a **profile** created in one appears in the other within about 20 seconds, and so do a rename and a delete.
 - [ ] With the network disconnected: the offline bar shows, creating a **profile** still works, and it reaches the other copy after reconnecting.
 
@@ -119,3 +119,9 @@ Syncing **addons**, settings, history or library (tickets 17 and 18); **override
 - When done, tick the boxes and add a line under `## Comments` saying what you verified and how.
 
 ## Comments
+
+- Verified `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` all pass. Every wiremock case of the first check is in `crates/core/tests/sync.rs`, including a real connection failure (the mock server is dropped and later rebound on the same port).
+- Not verified: the two manual checks (two desktop copies against the hosted project, and the disconnected-network run). They need the hosted project and a display; the boxes stay unticked.
+- Request shapes checked against the PostgREST docs (upsert is a POST with a JSON array, `on_conflict` and `Prefer: resolution=merge-duplicates`). The docs do not say how `return=minimal` combines with it; only the wiremock server has seen that exact header so far.
+- The cursor is percent-encoded (a `+` in `+00:00` would otherwise read as a space), and `apply_remote` writes the rows and the cursor in one transaction and does nothing if the **account** changed meanwhile.
+- Decisions: the offline bar shows on every screen except the player; a refused **profile** name raises a notice; `SelectProfile` ignores an id not in `State.profiles`.

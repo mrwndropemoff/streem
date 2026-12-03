@@ -80,6 +80,13 @@ async fn no_log_record_holds_the_password_or_a_token() {
         .respond_with(ResponseTemplate::new(204))
         .mount(&server)
         .await;
+    // Sync reads the table after sign-in. Served, so that wiremock does not log the unmatched
+    // request with its headers.
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/profiles"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
     let backend = BackendConfig {
         url: server.uri(),
         key: "test-public-key".into(),
