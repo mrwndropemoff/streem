@@ -28,7 +28,7 @@ use crate::library;
 use crate::playback::{self, Links, Reported};
 use crate::posters::{self, Poster, PosterCache};
 use crate::profiles;
-use crate::settings::{self, Settings};
+use crate::settings::{self, OverrideSetting, Settings};
 use crate::store::{Store, StoreError, StoredAddon};
 use crate::{
     CatalogRow, Command, ContinueItem, Details, InstalledAddon, LibraryItem, Load, Notice,
@@ -238,9 +238,22 @@ enum HistoryJob {
 
 enum ProfileJob {
     Load,
-    Create { id: String, name: String },
-    Rename { id: String, name: String },
-    Delete { id: String },
+    Create {
+        id: String,
+        name: String,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Delete {
+        id: String,
+    },
+    SetOverride {
+        id: String,
+        setting: OverrideSetting,
+        value: Option<String>,
+    },
 }
 
 enum SettingsJob {
@@ -400,6 +413,8 @@ impl App {
             let mut to_refresh = Vec::new();
             // A Real-Debrid key was saved: whether it differs from the one before.
             let mut key_saved = None;
+            // The startup load of the settings is no change of key: nothing is fetched for it.
+            let mut settings_loaded = false;
             // The startup load finished.
             let mut first_load = false;
             let mut reload_home = false;
@@ -662,6 +677,24 @@ impl App {
                 }
                 Message::Command(Command::SelectProfile { id }) => profiles::select(&mut state, id),
                 Message::Command(Command::SwitchProfile) => state.active_profile = None,
+                // Changes in `State` at once, like a settings command; the save follows.
+                Message::Command(Command::SetOverride {
+                    profile_id,
+                    setting,
+                    value,
+                }) => {
+                    let value = settings::non_blank(value);
+                    if let Some(profile) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
+                        profile.overrides.set(setting, value.clone());
+                        let id = profile_id;
+                        let _ = jobs.send(StoreJob::Profile(ProfileJob::SetOverride {
+                            id,
+                            setting,
+                            value,
+                        }));
+                        sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
+                    }
+                }
                 Message::Stored(Ok(StoreOutput::Profiles(list))) => {
                     profiles::replace(&mut state, list);
                 }
@@ -749,14 +782,14 @@ impl App {
                     match &job {
                         SettingsJob::SaveRealDebridKey(key) => {
                             key_set = true;
-                            let changed = state.settings.key() != key.as_deref();
-                            state.settings.real_debrid_key = key.clone();
-                            key_saved = Some(changed);
+                            state.account_settings.real_debrid_key = key.clone();
+                            // Whether the key in force changed is found out below.
+                            key_saved = Some(false);
                         }
                         SettingsJob::SaveLanguages { audio, subtitle } => {
                             languages_set = true;
-                            state.settings.audio_lang = audio.clone();
-                            state.settings.subtitle_lang = subtitle.clone();
+                            state.account_settings.audio_lang = audio.clone();
+                            state.account_settings.subtitle_lang = subtitle.clone();
                         }
                         SettingsJob::Load | SettingsJob::Reload => {}
                     }
@@ -791,22 +824,18 @@ impl App {
                 Message::Stored(Ok(StoreOutput::SettingsLoaded(saved))) => {
                     // A setting changed before the startup load finished is newer.
                     if !key_set {
-                        state.settings.real_debrid_key = saved.real_debrid_key;
+                        state.account_settings.real_debrid_key = saved.real_debrid_key;
                     }
                     if !languages_set {
-                        state.settings.audio_lang = saved.audio_lang;
-                        state.settings.subtitle_lang = saved.subtitle_lang;
+                        state.account_settings.audio_lang = saved.audio_lang;
+                        state.account_settings.subtitle_lang = saved.subtitle_lang;
                     }
-                    mark_skipped(&mut state.addons, &state.settings);
+                    settings_loaded = true;
                 }
                 Message::Stored(Ok(StoreOutput::SettingsPulled(saved))) => {
                     // shortcut: a change made between the pull and this answer is shown until the
                     // next restart as the pulled value, fix with a count of saves still queued
-                    let key_changed = state.settings.key() != saved.key();
-                    state.settings = saved;
-                    if key_changed {
-                        key_saved = Some(true);
-                    }
+                    state.account_settings = saved;
                 }
                 Message::Stored(Ok(StoreOutput::SettingsSaved)) => {
                     sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
@@ -976,6 +1005,19 @@ impl App {
                 held_back_until = None;
                 key_set = false;
                 languages_set = false;
+            }
+            // The settings in force follow the active **profile**, its **overrides** and the
+            // **account**'s values, whichever of them just changed.
+            let resolved = settings::resolve_settings(
+                &state.account_settings,
+                profiles::active_overrides(&state),
+            );
+            if resolved != state.settings {
+                if resolved.key() != state.settings.key() && !settings_loaded {
+                    key_saved = Some(true);
+                }
+                state.settings = resolved;
+                mark_skipped(&mut state.addons, &state.settings);
             }
             if forget_account {
                 current_account = None;
@@ -1641,6 +1683,9 @@ fn run_profile_job(store: &Store, job: ProfileJob) -> Result<StoreOutput, StoreE
         ProfileJob::Create { id, name } => store.create_profile(&id, &name)?,
         ProfileJob::Rename { id, name } => store.rename_profile(&id, &name)?,
         ProfileJob::Delete { id } => store.delete_profile(&id)?,
+        ProfileJob::SetOverride { id, setting, value } => {
+            store.set_override(&id, setting, value.as_deref())?;
+        }
     }
     Ok(StoreOutput::Profiles(store.list_profiles()?))
 }

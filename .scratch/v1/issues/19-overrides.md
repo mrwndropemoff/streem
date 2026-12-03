@@ -82,9 +82,9 @@ The rules from ticket 12 apply to **override** keys too: never log one, never pu
 
 ## Acceptance checks
 
-- [ ] `cargo test -p streem-core` passes, including table-driven tests of `resolve_settings` covering, for each setting: **account** value only; **override** only; both (the **override** wins); neither; plus subtitle `"off"` over an **account** language, and no active **profile**.
-- [ ] Tests against a `wiremock` server that: with an **account** key and **profile** A overriding it, a placeholder **addon** is requested with A's key when A is active and with the **account**'s key when B is active; with no **account** key and an **override** on A, the **addon** is skipped for B and works for A; `SetOverride` pushes the `profiles` row; a pulled `profiles` row with a new **override** key changes `State.settings` for the active **profile**; removing an **override** falls back to the **account** value.
-- [ ] A test captures the log output while an **override** key is set and used, and asserts the key does not appear.
+- [x] `cargo test -p streem-core` passes, including table-driven tests of `resolve_settings` covering, for each setting: **account** value only; **override** only; both (the **override** wins); neither; plus subtitle `"off"` over an **account** language, and no active **profile**.
+- [x] Tests against a `wiremock` server that: with an **account** key and **profile** A overriding it, a placeholder **addon** is requested with A's key when A is active and with the **account**'s key when B is active; with no **account** key and an **override** on A, the **addon** is skipped for B and works for A; `SetOverride` pushes the `profiles` row; a pulled `profiles` row with a new **override** key changes `State.settings` for the active **profile**; removing an **override** falls back to the **account** value.
+- [x] A test captures the log output while an **override** key is set and used, and asserts the key does not appear.
 - [ ] `cargo run -p streem-desktop`: set an **override** audio language on one **profile**, play something, and it applies; switch **profile** and the **account**'s language applies.
 
 ## Rules
@@ -98,3 +98,7 @@ The rules from ticket 12 apply to **override** keys too: never log one, never pu
 - When done, tick the boxes and add a line under `## Comments` saying what you verified and how.
 
 ## Comments
+
+- Verified with `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (all pass): table-driven `resolve_settings` tests in `settings.rs`; `wiremock` tests in `tests/core.rs` (A's key vs the account's per profile, skipped for B, removal falls back, overrides survive a restart), `tests/sync.rs` (`SetOverride` pushes the row, a pulled override changes `State.settings`) and `tests/secrets.rs` (override key in no log record or `{:?}`).
+- NOT verified: the last box (`cargo run -p streem-desktop`, playing with an override audio language). It needs a display and mpv; the Settings screen compiles and passes clippy but was not looked at.
+- The key-change effects were already one block run after every message in `app.rs`; `SelectProfile`, `SetOverride`, sync and account changes now all reach it through the recompute of `State.settings`, so I did not extract a separate function.

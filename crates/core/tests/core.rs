@@ -2886,3 +2886,131 @@ async fn settings_survive_a_restart() {
     assert_eq!(state.settings.real_debrid_key.as_deref(), Some(KEY));
     assert_eq!(state.settings.audio_lang.as_deref(), Some("eng"));
 }
+
+// ---- Overrides ------------------------------------------------------------------------------
+
+use streem_core::OverrideSetting;
+
+const OWN_KEY: &str = "OWNKEY456";
+
+async fn set_override(core: &Core, id: &str, setting: OverrideSetting, value: Option<&str>) {
+    core.send(Command::SetOverride {
+        profile_id: id.into(),
+        setting,
+        value: value.map(str::to_string),
+    });
+}
+
+async fn wait_for_path(server: &MockServer, what: &str, wanted: &str, count: usize) {
+    for _ in 0..250 {
+        let paths = request_paths(server).await;
+        if paths.iter().filter(|p| *p == wanted).count() >= count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}: {wanted}");
+}
+
+#[tokio::test]
+async fn an_addon_is_requested_with_the_key_of_the_active_profile_else_the_accounts() {
+    let server = MockServer::start().await;
+    serve_debrid_addon(&server, KEY).await;
+    serve_debrid_addon(&server, OWN_KEY).await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path());
+    set_key(&core, Some(KEY)).await;
+    core.send(Command::InstallAddon {
+        url: debrid_template(&server),
+    });
+    wait_for(&core, "installed", |s| {
+        debrid_ready(s) && rows_settled(s, 1)
+    })
+    .await;
+
+    let ana = new_profile(&core, "Ana").await;
+    set_override(&core, &ana, OverrideSetting::RealDebridKey, Some(OWN_KEY)).await;
+    let own_catalog = format!("/realdebrid={OWN_KEY}/catalog/movie/top.json");
+    wait_for_path(&server, "A's key used", &own_catalog, 1).await;
+
+    let bo = new_profile(&core, "Bo").await;
+    let state = wait_for(&core, "the account's key", |s| {
+        s.settings.key() == Some(KEY)
+    })
+    .await;
+    assert_eq!(state.account_settings.key(), Some(KEY));
+    let account_catalog = format!("/realdebrid={KEY}/catalog/movie/top.json");
+    // Once when the key was saved, once more when B was selected.
+    wait_for_path(&server, "the account's key used for B", &account_catalog, 2).await;
+
+    select_profile(&core, &ana).await;
+    wait_for_path(&server, "A's key used again", &own_catalog, 2).await;
+    select_profile(&core, &bo).await;
+}
+
+#[tokio::test]
+async fn with_no_account_key_an_override_works_for_its_profile_only() {
+    let server = MockServer::start().await;
+    serve_debrid_addon(&server, OWN_KEY).await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path());
+    core.send(Command::InstallAddon {
+        url: debrid_template(&server),
+    });
+    wait_for(&core, "listed", |s| !s.addons.is_empty()).await;
+    let ana = new_profile(&core, "Ana").await;
+    set_override(&core, &ana, OverrideSetting::RealDebridKey, Some(OWN_KEY)).await;
+    let state = wait_for(&core, "working for A", |s| {
+        debrid_ready(s) && rows_settled(s, 1)
+    })
+    .await;
+    assert!(matches!(&state.home[0].items, Load::Ready(items) if items.len() == 1));
+
+    new_profile(&core, "Bo").await;
+    let state = wait_for(&core, "skipped for B", |s| !debrid_ready(s)).await;
+    assert_eq!(state.addons[0].skipped_reason.as_deref(), Some(SKIPPED));
+}
+
+#[tokio::test]
+async fn removing_an_override_falls_back_to_the_account_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path());
+    set_key(&core, Some(KEY)).await;
+    core.send(Command::SetPlaybackLanguages {
+        audio: Some("eng".into()),
+        subtitle: Some("eng".into()),
+    });
+    let ana = new_profile(&core, "Ana").await;
+    set_override(&core, &ana, OverrideSetting::RealDebridKey, Some(OWN_KEY)).await;
+    set_override(&core, &ana, OverrideSetting::AudioLang, Some("jpn")).await;
+    set_override(&core, &ana, OverrideSetting::SubtitleLang, Some("off")).await;
+    let state = wait_for(&core, "overrides", |s| {
+        s.settings.key() == Some(OWN_KEY) && s.settings.subtitle_lang.is_none()
+    })
+    .await;
+    assert_eq!(state.settings.audio_lang.as_deref(), Some("jpn"));
+
+    // They are saved: a restart brings them back.
+    drop(core);
+    let core = restart(dir.path(), &ana).await;
+    let state = wait_for(&core, "overrides again", |s| {
+        s.settings.key() == Some(OWN_KEY)
+    })
+    .await;
+    assert_eq!(state.settings.audio_lang.as_deref(), Some("jpn"));
+
+    for setting in [
+        OverrideSetting::RealDebridKey,
+        OverrideSetting::AudioLang,
+        OverrideSetting::SubtitleLang,
+    ] {
+        set_override(&core, &ana, setting, None).await;
+    }
+    let state = wait_for(&core, "the account's values", |s| {
+        s.settings.key() == Some(KEY)
+    })
+    .await;
+    assert_eq!(state.settings, state.account_settings);
+    assert_eq!(state.settings.audio_lang.as_deref(), Some("eng"));
+    assert_eq!(state.settings.subtitle_lang.as_deref(), Some("eng"));
+}

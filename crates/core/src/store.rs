@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::Value;
 
 use crate::backend::sync::{Kind, Row, SyncTable};
-use crate::settings::Settings;
+use crate::settings::{OverrideSetting, Overrides, Settings};
 
 use crate::{ContinueItem, LibraryItem, Profile};
 
@@ -315,13 +315,18 @@ impl Store {
     pub fn list_profiles(&self) -> Result<Vec<Profile>, StoreError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT id, name FROM profiles
+            "SELECT id, name, real_debrid_key, audio_lang, subtitle_lang FROM profiles
              WHERE account_id = ?1 AND deleted = 0 ORDER BY name COLLATE NOCASE, name, id",
         )?;
         let rows = statement.query_map(params![self.account_id()], |row| {
             Ok(Profile {
                 id: row.get(0)?,
                 name: row.get(1)?,
+                overrides: Overrides {
+                    real_debrid_key: row.get(2)?,
+                    audio_lang: row.get(3)?,
+                    subtitle_lang: row.get(4)?,
+                },
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -344,6 +349,26 @@ impl Store {
             "UPDATE profiles SET name = ?3, dirty = 1, updated_at = MAX(?4, updated_at + 1)
              WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
             params![self.account_id(), id, name, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// Sets one **override** of a **profile**, or removes it with `None`. Always later than the
+    /// change before it, like a rename.
+    pub fn set_override(
+        &self,
+        id: &str,
+        setting: OverrideSetting,
+        value: Option<&str>,
+    ) -> Result<(), StoreError> {
+        // The column comes from a fixed list, never from the caller's text.
+        self.lock().execute(
+            &format!(
+                "UPDATE profiles SET {} = ?3, dirty = 1, updated_at = MAX(?4, updated_at + 1)
+                 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
+                setting.column()
+            ),
+            params![self.account_id(), id, value, now_millis()],
         )?;
         Ok(())
     }

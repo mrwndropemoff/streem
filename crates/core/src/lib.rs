@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use addon::types::{Meta, MetaPreview, Video};
 pub use backend::BackendConfig;
 pub use posters::Poster;
-pub use settings::Settings;
+pub use settings::{OverrideSetting, Overrides, SUBTITLES_OFF, Settings};
 
 /// Installed on first launch.
 const CINEMETA_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
@@ -139,6 +139,13 @@ pub enum Command {
     },
     /// Clears [`State::active_profile`], which takes the person back to the picker.
     SwitchProfile,
+    /// Sets one **override** of a **profile**, or removes it with `None`; a blank value removes
+    /// it too. The **profile** need not be the active one. The value may be a key: never log it.
+    SetOverride {
+        profile_id: String,
+        setting: OverrideSetting,
+        value: Option<String>,
+    },
     /// Runs a sync pass now. `Core` also syncs by itself, after sign-in, every 20 seconds and
     /// a second after a local change.
     SyncNow,
@@ -232,6 +239,21 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("SelectProfile").field("id", id).finish()
             }
             Command::SwitchProfile => f.write_str("SwitchProfile"),
+            Command::SetOverride {
+                profile_id,
+                setting,
+                value,
+            } => {
+                let shown = match setting {
+                    OverrideSetting::RealDebridKey => hidden(value.is_some()).to_string(),
+                    _ => format!("{value:?}"),
+                };
+                f.debug_struct("SetOverride")
+                    .field("profile_id", profile_id)
+                    .field("setting", setting)
+                    .field("value", &format_args!("{shown}"))
+                    .finish()
+            }
             Command::SyncNow => f.write_str("SyncNow"),
         }
     }
@@ -278,8 +300,11 @@ pub struct State {
     /// What to pick up again, most recently watched first: unfinished videos, one for each
     /// title. Empty until it is loaded from local storage at startup.
     pub continue_watching: Vec<ContinueItem>,
-    /// Loaded from local storage at startup, all unset until then. A settings command changes
-    /// them at once; the save follows.
+    /// The **account**'s own values, loaded from local storage at startup, all unset until
+    /// then. A settings command changes them at once; the save follows.
+    pub account_settings: Settings,
+    /// The settings in force: the active **profile**'s **overrides** over `account_settings`.
+    /// Recomputed by `Core`; never set by the UI.
     pub settings: Settings,
     /// The **profiles** of the **account**, ordered by name. Empty until loaded from local
     /// storage.
@@ -295,6 +320,7 @@ pub struct State {
 pub struct Profile {
     pub id: String,
     pub name: String,
+    pub overrides: Overrides,
 }
 
 /// A title in the library: enough to draw its poster and open its details again.

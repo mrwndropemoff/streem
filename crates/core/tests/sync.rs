@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use streem_core::{BackendConfig, Command, Core, Session, State};
+use streem_core::{BackendConfig, Command, Core, OverrideSetting, Session, State};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -1424,4 +1424,44 @@ async fn choosing_another_profile_while_playing_stops_and_saves_under_the_first(
 
     select(&core, &ana).await;
     wait_for(&core, "Ana continues", |s| continue_positions(s) == [600.0]).await;
+}
+
+#[tokio::test]
+async fn an_override_is_pushed_with_its_profile_row() {
+    let (server, _remote, _dir, core) = signed_in().await;
+    let id = create(&core, "Ana").await;
+    sync_now(&server, &core).await;
+    let posts = requests(&server, "POST").await.len();
+
+    core.send(Command::SetOverride {
+        profile_id: id.clone(),
+        setting: OverrideSetting::AudioLang,
+        value: Some("jpn".into()),
+    });
+    wait_for_requests(&server, "POST", posts + 1).await;
+    let posts = requests(&server, "POST").await;
+    let row = &body(posts.last().unwrap())[0];
+    assert_eq!(row["id"], id);
+    assert_eq!(row["audio_lang"], "jpn");
+    assert_eq!(row["real_debrid_key"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_pulled_override_changes_the_settings_of_the_active_profile() {
+    let (server, remote, _dir, core) = signed_in().await;
+    let id = create(&core, "Ana").await;
+    core.send(Command::SelectProfile { id: id.clone() });
+    sync_now(&server, &core).await;
+
+    let mut row = remote_row(&id, "Ana", i64::MAX / 2, false, "2030-01-01T00:00:00+00:00");
+    row["real_debrid_key"] = json!("PULLEDKEY");
+    row["subtitle_lang"] = json!("off");
+    remote.set(vec![row]);
+    sync_now(&server, &core).await;
+    let state = wait_for(&core, "the pulled override", |s| {
+        s.settings.key() == Some("PULLEDKEY")
+    })
+    .await;
+    assert_eq!(state.account_settings.key(), None);
+    assert_eq!(state.settings.subtitle_lang, None);
 }

@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use streem_core::{Command, Core, Load, State};
+use streem_core::{Command, Core, Load, OverrideSetting, State};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -48,6 +48,14 @@ async fn wait_for(core: &Core, what: &str, done: impl Fn(&State) -> bool) -> std
     );
 }
 
+fn init_logger() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+}
+
 async fn serve(server: &MockServer, request_path: &str, status: u16, body: &str) {
     Mock::given(method("GET"))
         .and(path(request_path))
@@ -80,8 +88,7 @@ async fn serve_debrid_addon(server: &MockServer) {
 
 #[tokio::test]
 async fn the_key_appears_in_no_log_record_notice_or_state() {
-    log::set_logger(&Capture).unwrap();
-    log::set_max_level(log::LevelFilter::Trace);
+    init_logger();
     log::info!(target: "canary", "capture works");
 
     let server = MockServer::start().await;
@@ -156,5 +163,72 @@ async fn the_key_appears_in_no_log_record_notice_or_state() {
     }
     for text in records.iter().chain(&printed) {
         assert!(!text.contains(KEY_MARK), "the key leaked: {text}");
+    }
+}
+
+/// A key that only a **profile** has, with the same shape as [`KEY`].
+const OWN_KEY: &str = "OWNSECRET/7 y";
+const OWN_KEY_MARK: &str = "OWNSECRET";
+const OWN_ENCODED_KEY: &str = "OWNSECRET%2F7%20y";
+
+#[tokio::test]
+async fn an_override_key_appears_in_no_log_record_notice_or_state() {
+    init_logger();
+    log::info!(target: "canary", "capture works");
+
+    let server = MockServer::start().await;
+    let base = format!("/realdebrid={OWN_ENCODED_KEY}");
+    let manifest = r#"{"id": "org.example.debrid", "version": "1.0.0", "name": "Debrid",
+        "types": ["movie"], "resources": ["catalog"],
+        "catalogs": [{"type": "movie", "id": "top"}]}"#;
+    serve(&server, &format!("{base}/manifest.json"), 200, manifest).await;
+    let catalog = r#"{"metas": [{"id": "tt1", "type": "movie", "name": "A Film"}]}"#;
+    serve(
+        &server,
+        &format!("{base}/catalog/movie/top.json"),
+        200,
+        catalog,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::start_with_defaults(dir.path().to_path_buf(), || {}, Vec::new());
+    let mut printed = Vec::new();
+
+    core.send(Command::CreateProfile { name: "Ana".into() });
+    let state = wait_for(&core, "the profile", |s| !s.profiles.is_empty()).await;
+    let id = state.profiles[0].id.clone();
+    core.send(Command::SelectProfile { id: id.clone() });
+    let command = Command::SetOverride {
+        profile_id: id,
+        setting: OverrideSetting::RealDebridKey,
+        value: Some(OWN_KEY.into()),
+    };
+    printed.push(format!("{command:?}"));
+    core.send(command);
+    wait_for(&core, "key in force", |s| s.settings.key() == Some(OWN_KEY)).await;
+    core.send(Command::InstallAddon {
+        url: format!(
+            "{}/realdebrid={{real_debrid_key}}/manifest.json",
+            server.uri()
+        ),
+    });
+    let state = wait_for(&core, "home row ready", |s| {
+        matches!(s.home.first().map(|row| &row.items), Some(Load::Ready(_)))
+    })
+    .await;
+    printed.push(format!("{state:?}"));
+
+    drop(core);
+    let requested = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requested
+            .iter()
+            .any(|request| request.url.path().contains(OWN_ENCODED_KEY)),
+        "the addon was asked with the key"
+    );
+    let records = RECORDS.lock().unwrap().clone();
+    assert!(records.iter().any(|line| line.contains(" canary: ")));
+    for text in records.iter().chain(&printed) {
+        assert!(!text.contains(OWN_KEY_MARK), "the key leaked: {text}");
     }
 }

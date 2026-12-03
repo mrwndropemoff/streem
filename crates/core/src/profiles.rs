@@ -2,7 +2,7 @@
 //! local storage and syncing by the sync engine; this decides what to save and keeps `State` in
 //! step with what was saved.
 
-use crate::{Profile, State};
+use crate::{Overrides, Profile, State};
 
 /// Shown when a **profile** name is refused.
 pub(crate) const NAME_NOTICE: &str = "A profile name must have 1 to 30 characters.";
@@ -24,6 +24,16 @@ pub(crate) fn replace(state: &mut State, profiles: Vec<Profile>) {
     {
         state.active_profile = None;
     }
+}
+
+/// The **overrides** of the active **profile**, if there is one.
+pub(crate) fn active_overrides(state: &State) -> Option<&Overrides> {
+    let active = state.active_profile.as_deref()?;
+    state
+        .profiles
+        .iter()
+        .find(|profile| profile.id == active)
+        .map(|profile| &profile.overrides)
 }
 
 /// Makes `id` the active **profile**. Ignored when there is no such **profile**.
