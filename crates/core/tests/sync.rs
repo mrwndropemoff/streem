@@ -896,3 +896,514 @@ async fn a_pulled_removal_is_not_undone_by_a_refresh_still_running() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(core.state().addons.is_empty());
 }
+
+// Per-profile history and library: the `watch_progress` and `library_items` tables.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// One table of a fake Supabase: answers a GET with its rows and merges what a POST sends, as
+/// the server's row guard does: a row older than the stored one is ignored. Every change is
+/// stamped with a later `server_updated_at`.
+#[derive(Clone)]
+struct Fake {
+    rows: Arc<Mutex<Vec<Value>>>,
+    key: &'static [&'static str],
+}
+
+static STAMP: AtomicU64 = AtomicU64::new(1);
+
+impl Fake {
+    fn new(key: &'static [&'static str]) -> Fake {
+        Fake {
+            rows: Arc::default(),
+            key,
+        }
+    }
+
+    fn put(&self, mut row: Value) {
+        let same = |a: &Value, b: &Value| self.key.iter().all(|name| a[*name] == b[*name]);
+        let mut rows = self.rows.lock().unwrap();
+        if let Some(index) = rows.iter().position(|old| same(old, &row)) {
+            if row["updated_at"].as_i64() < rows[index]["updated_at"].as_i64() {
+                return;
+            }
+            rows.remove(index);
+        }
+        let stamp = STAMP.fetch_add(1, Ordering::SeqCst);
+        row["server_updated_at"] = json!(format!("2026-01-01T00:00:00.{stamp:06}+00:00"));
+        rows.push(row);
+    }
+
+    fn rows(&self) -> Vec<Value> {
+        self.rows.lock().unwrap().clone()
+    }
+}
+
+impl Respond for Fake {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if request.method.as_str() == "POST" {
+            for row in body(request) {
+                self.put(row);
+            }
+            return ResponseTemplate::new(201);
+        }
+        ResponseTemplate::new(200).set_body_json(self.rows())
+    }
+}
+
+struct Fakes {
+    profiles: Fake,
+    addons: Fake,
+    progress: Fake,
+    library: Fake,
+}
+
+const FILM_MANIFEST: &str = r#"{"id": "org.example.film", "version": "1.0.0", "name": "Film",
+    "types": ["movie"], "resources": ["meta", "stream"], "catalogs": []}"#;
+
+/// A server with Auth, the `profiles`, `addons`, `watch_progress` and `library_items` tables,
+/// and an **addon** that knows the film `tt1`.
+async fn film_server() -> (MockServer, Fakes) {
+    let server = MockServer::start().await;
+    for (grant, refresh_token) in [("password", "refresh-1"), ("refresh_token", "refresh-next")] {
+        Mock::given(method("POST"))
+            .and(path("/auth/v1/token"))
+            .and(query_param("grant_type", grant))
+            .respond_with(tokens(refresh_token))
+            .mount(&server)
+            .await;
+    }
+    let fakes = Fakes {
+        profiles: Fake::new(&["id"]),
+        addons: Fake::new(&["account_id", "url"]),
+        progress: Fake::new(&["profile_id", "video_id"]),
+        library: Fake::new(&["profile_id", "meta_id"]),
+    };
+    for (name, fake) in [
+        ("profiles", &fakes.profiles),
+        ("addons", &fakes.addons),
+        ("watch_progress", &fakes.progress),
+        ("library_items", &fakes.library),
+    ] {
+        for http_method in ["GET", "POST"] {
+            Mock::given(method(http_method))
+                .and(path(format!("/rest/v1/{name}")))
+                .respond_with(fake.clone())
+                .mount(&server)
+                .await;
+        }
+    }
+    let answers = [
+        ("/film/manifest.json", FILM_MANIFEST),
+        (
+            "/film/meta/movie/tt1.json",
+            r#"{"meta": {"id": "tt1", "type": "movie", "name": "A Film"}}"#,
+        ),
+        (
+            "/film/stream/movie/tt1.json",
+            r#"{"streams": [{"name": "Direct", "url": "https://cdn.example/Film.mkv"}]}"#,
+        ),
+    ];
+    for (request_path, answer) in answers {
+        Mock::given(method("GET"))
+            .and(path(request_path))
+            .respond_with(ResponseTemplate::new(200).set_body_string(answer))
+            .mount(&server)
+            .await;
+    }
+    (server, fakes)
+}
+
+/// Signed in to the account of `film_server`, with the film **addon** installed.
+async fn film_device(server: &MockServer, dir: &Path) -> Core {
+    let defaults = vec![format!("{}/film/manifest.json", server.uri())];
+    let core = Core::start_with_options(dir.to_path_buf(), Some(backend(server)), || {}, defaults);
+    sign_in(&core).await;
+    wait_for(&core, "the film addon", |s| s.addons.len() == 1).await;
+    core
+}
+
+async fn select(core: &Core, id: &str) {
+    wait_for(core, "the profile is listed", |s| {
+        s.profiles.iter().any(|p| p.id == id)
+    })
+    .await;
+    core.send(Command::SelectProfile { id: id.into() });
+    wait_for(core, "the profile is active", |s| {
+        s.active_profile.as_deref() == Some(id)
+    })
+    .await;
+}
+
+/// A device with two **profiles**, the first active, and the film open.
+async fn device_with_two_profiles() -> (MockServer, Fakes, tempfile::TempDir, Core, String, String)
+{
+    let (server, fakes) = film_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = film_device(&server, dir.path()).await;
+    let ana = create(&core, "Ana").await;
+    let bo = create(&core, "Bo").await;
+    select(&core, &ana).await;
+    core.send(Command::OpenTitle {
+        meta_type: "movie".into(),
+        meta_id: "tt1".into(),
+    });
+    wait_for(&core, "the film", |s| {
+        s.details
+            .as_ref()
+            .is_some_and(|d| matches!(d.meta, streem_core::Load::Ready(_)))
+    })
+    .await;
+    (server, fakes, dir, core, ana, bo)
+}
+
+async fn start_playing(core: &Core) -> Arc<State> {
+    // The streams of an earlier `start_playing` are still listed.
+    if core
+        .state()
+        .details
+        .as_ref()
+        .is_some_and(|d| d.streams.is_none())
+    {
+        core.send(Command::LoadStreams {
+            video_id: "tt1".into(),
+        });
+    }
+    wait_for(core, "the streams", |s| {
+        s.details
+            .as_ref()
+            .and_then(|d| d.streams.as_ref())
+            .is_some_and(|list| {
+                list.groups.iter().any(|group| {
+                    matches!(&group.streams, streem_core::Load::Ready(items) if !items.is_empty())
+                })
+            })
+    })
+    .await;
+    core.send(Command::Play {
+        addon_id: "org.example.film".into(),
+        stream_index: 0,
+    });
+    wait_for(core, "playback", |s| s.playback.is_some()).await
+}
+
+fn report(position_secs: f64) -> Command {
+    Command::ReportPlayback(streem_core::PlaybackReport {
+        position_secs,
+        duration_secs: 1000.0,
+        buffering: false,
+        ended: false,
+        failed: None,
+    })
+}
+
+/// Plays the film up to `position_secs` and stops.
+async fn watch(core: &Core, position_secs: f64) {
+    start_playing(core).await;
+    core.send(report(position_secs));
+    core.send(Command::StopPlayback);
+    wait_for(core, "stopped", |s| s.playback.is_none()).await;
+}
+
+fn continue_positions(state: &State) -> Vec<f64> {
+    state
+        .continue_watching
+        .iter()
+        .map(|item| item.position_secs)
+        .collect()
+}
+
+fn progress_row(profile: &str, position_secs: f64, updated_at: i64) -> Value {
+    json!({
+        "account_id": ACCOUNT, "profile_id": profile, "video_id": "tt1", "meta_id": "tt1",
+        "meta_type": "movie", "name": "A Film", "poster": null,
+        "position_secs": position_secs, "duration_secs": 1000.0, "deleted": false,
+        "updated_at": updated_at,
+    })
+}
+
+fn library_row(profile: &str, updated_at: i64) -> Value {
+    json!({
+        "account_id": ACCOUNT, "profile_id": profile, "meta_id": "tt1", "meta_type": "movie",
+        "name": "A Film", "poster": null, "deleted": false, "updated_at": updated_at,
+    })
+}
+
+/// Asks for a pass and waits until it has pulled the last table.
+async fn sync_all(server: &MockServer, core: &Core) {
+    let pulls = table_requests(server, "GET", "library_items").await.len();
+    core.send(Command::SyncNow);
+    wait_for_table(server, "GET", "library_items", pulls + 1).await;
+}
+
+/// Long enough for the answer of the disk to a pull to have come.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+const LATER: i64 = 9_000_000_000_000;
+
+#[tokio::test]
+async fn progress_saved_under_one_profile_is_not_continued_under_another() {
+    let (_server, _fakes, _dir, core, ana, bo) = device_with_two_profiles().await;
+    watch(&core, 600.0).await;
+    wait_for(&core, "Ana continues", |s| continue_positions(s) == [600.0]).await;
+
+    select(&core, &bo).await;
+    settle().await;
+    assert!(core.state().continue_watching.is_empty());
+
+    select(&core, &ana).await;
+    wait_for(&core, "Ana continues again", |s| {
+        continue_positions(s) == [600.0]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_library_item_added_under_one_profile_is_not_in_the_library_of_another() {
+    let (_server, _fakes, _dir, core, ana, bo) = device_with_two_profiles().await;
+    core.send(Command::AddToLibrary);
+    wait_for(&core, "in Ana's library", |s| {
+        s.library.len() == 1 && s.details.as_ref().is_some_and(|d| d.in_library)
+    })
+    .await;
+
+    select(&core, &bo).await;
+    let state = core.state();
+    assert!(state.library.is_empty());
+    assert!(!state.details.as_ref().unwrap().in_library);
+    settle().await;
+    let state = core.state();
+    assert!(state.library.is_empty());
+    assert!(!state.details.as_ref().unwrap().in_library);
+
+    select(&core, &ana).await;
+    wait_for(&core, "in Ana's library again", |s| {
+        s.library.len() == 1 && s.details.as_ref().is_some_and(|d| d.in_library)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_no_active_profile_both_lists_are_empty_and_nothing_is_saved() {
+    let (server, fakes, _dir, core, _ana, _bo) = device_with_two_profiles().await;
+    watch(&core, 600.0).await;
+    core.send(Command::AddToLibrary);
+    wait_for(&core, "both lists filled", |s| {
+        s.library.len() == 1 && s.continue_watching.len() == 1
+    })
+    .await;
+    sync_all(&server, &core).await;
+    let (progress, library) = (fakes.progress.rows().len(), fakes.library.rows().len());
+
+    core.send(Command::SwitchProfile);
+    let state = wait_for(&core, "no profile", |s| s.active_profile.is_none()).await;
+    assert!(state.library.is_empty() && state.continue_watching.is_empty());
+
+    // Nothing is saved: neither a library change nor what plays.
+    core.send(Command::RemoveFromLibrary {
+        meta_id: "tt1".into(),
+    });
+    core.send(Command::DismissContinue {
+        meta_id: "tt1".into(),
+    });
+    watch(&core, 700.0).await;
+    core.send(Command::AddToLibrary);
+    sync_all(&server, &core).await;
+    sync_all(&server, &core).await;
+    let state = core.state();
+    assert!(state.library.is_empty() && state.continue_watching.is_empty());
+    assert_eq!(fakes.progress.rows().len(), progress);
+    assert_eq!(fakes.library.rows().len(), library);
+    assert_eq!(fakes.progress.rows()[0]["position_secs"], 600.0);
+    assert_eq!(fakes.progress.rows()[0]["deleted"], false);
+    assert_eq!(fakes.library.rows()[0]["deleted"], false);
+}
+
+#[tokio::test]
+async fn a_save_pushes_a_row_with_the_active_profile_and_the_composite_conflict_key() {
+    let (server, _fakes, _dir, core, ana, _bo) = device_with_two_profiles().await;
+    watch(&core, 600.0).await;
+    core.send(Command::AddToLibrary);
+
+    wait_for_table(&server, "POST", "watch_progress", 1).await;
+    wait_for_table(&server, "POST", "library_items", 1).await;
+    let conflict = |request: &Request| {
+        request
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "on_conflict")
+            .map(|(_, value)| value.into_owned())
+    };
+    let post = table_requests(&server, "POST", "watch_progress")
+        .await
+        .remove(0);
+    assert_eq!(conflict(&post).as_deref(), Some("profile_id,video_id"));
+    let row = body(&post).remove(0);
+    assert_eq!(row["profile_id"], ana);
+    assert_eq!(row["account_id"], ACCOUNT);
+    assert_eq!(row["video_id"], "tt1");
+    assert_eq!(row["position_secs"], 600.0);
+    assert_eq!(row["deleted"], false);
+    assert!(!row.as_object().unwrap().contains_key("dirty"));
+    let post = table_requests(&server, "POST", "library_items")
+        .await
+        .remove(0);
+    assert_eq!(conflict(&post).as_deref(), Some("profile_id,meta_id"));
+    assert_eq!(body(&post)[0]["profile_id"], ana);
+}
+
+#[tokio::test]
+async fn a_pulled_row_of_the_active_profile_appears_and_one_of_another_does_not_change_state() {
+    let (server, fakes, _dir, core, ana, bo) = device_with_two_profiles().await;
+    let before = core.state();
+
+    fakes.progress.put(progress_row(&bo, 300.0, LATER));
+    fakes.library.put(library_row(&bo, LATER));
+    sync_all(&server, &core).await;
+    settle().await;
+    assert_eq!(*core.state(), *before);
+
+    fakes.progress.put(progress_row(&ana, 400.0, LATER));
+    fakes.library.put(library_row(&ana, LATER));
+    sync_all(&server, &core).await;
+    wait_for(&core, "Ana's rows", |s| {
+        continue_positions(s) == [400.0] && s.library.len() == 1
+    })
+    .await;
+    assert!(core.state().details.as_ref().unwrap().in_library);
+
+    // Bo's rows were kept, and show once Bo is chosen.
+    select(&core, &bo).await;
+    wait_for(&core, "Bo's rows", |s| {
+        continue_positions(s) == [300.0] && s.library.len() == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pulled_row_replaces_the_local_position_only_when_it_is_newer() {
+    let (server, fakes, _dir, core, ana, _bo) = device_with_two_profiles().await;
+    watch(&core, 600.0).await;
+    wait_for(&core, "saved", |s| continue_positions(s) == [600.0]).await;
+    wait_for_table(&server, "POST", "watch_progress", 1).await;
+
+    fakes.progress.rows.lock().unwrap().clear();
+    fakes.progress.put(progress_row(&ana, 100.0, 1));
+    sync_all(&server, &core).await;
+    settle().await;
+    assert_eq!(continue_positions(&core.state()), [600.0]);
+
+    fakes.progress.rows.lock().unwrap().clear();
+    fakes.progress.put(progress_row(&ana, 200.0, LATER));
+    sync_all(&server, &core).await;
+    wait_for(&core, "the newer position", |s| {
+        continue_positions(s) == [200.0]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn play_resumes_from_a_position_that_arrived_by_sync() {
+    let (server, fakes, _dir, core, ana, _bo) = device_with_two_profiles().await;
+    fakes.progress.put(progress_row(&ana, 400.0, LATER));
+    sync_all(&server, &core).await;
+    wait_for(&core, "the pulled position", |s| {
+        continue_positions(s) == [400.0]
+    })
+    .await;
+
+    let state = start_playing(&core).await;
+
+    assert_eq!(
+        state
+            .playback
+            .as_ref()
+            .unwrap()
+            .seek
+            .as_ref()
+            .unwrap()
+            .position_secs,
+        400.0
+    );
+}
+
+#[tokio::test]
+async fn a_pull_during_playback_of_the_same_video_causes_no_seek() {
+    let (server, fakes, _dir, core, ana, _bo) = device_with_two_profiles().await;
+    start_playing(&core).await;
+    core.send(report(50.0));
+
+    fakes.progress.put(progress_row(&ana, 700.0, LATER));
+    sync_all(&server, &core).await;
+    wait_for(&core, "the pulled position listed", |s| {
+        continue_positions(s) == [700.0]
+    })
+    .await;
+    let playing = core.state().playback.clone().unwrap();
+    assert_eq!(playing.seek, None);
+    assert_eq!(playing.position_secs, 50.0);
+
+    // The player's next save is the most recent change, so it wins everywhere.
+    core.send(report(800.0));
+    core.send(Command::StopPlayback);
+    wait_for(&core, "the local position", |s| {
+        continue_positions(s) == [800.0]
+    })
+    .await;
+    for _ in 0..300 {
+        if fakes.progress.rows()[0]["position_secs"] == 800.0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pushed = fakes.progress.rows().remove(0);
+    assert_eq!(pushed["position_secs"], 800.0);
+    assert!(pushed["updated_at"].as_i64().unwrap() > LATER);
+}
+
+#[tokio::test]
+async fn the_same_profile_on_two_devices_keeps_the_most_recent_save() {
+    let (server, fakes, _dir, one, ana, _bo) = device_with_two_profiles().await;
+    wait_for_table(&server, "POST", "profiles", 1).await;
+    let other_dir = tempfile::tempdir().unwrap();
+    let two = film_device(&server, other_dir.path()).await;
+    sync_all(&server, &two).await;
+    select(&two, &ana).await;
+    for core in [&one, &two] {
+        core.send(Command::OpenTitle {
+            meta_type: "movie".into(),
+            meta_id: "tt1".into(),
+        });
+    }
+    wait_for(&two, "the film", |s| {
+        s.details
+            .as_ref()
+            .is_some_and(|d| matches!(d.meta, streem_core::Load::Ready(_)))
+    })
+    .await;
+
+    watch(&one, 300.0).await;
+    wait_for_table(&server, "POST", "watch_progress", 1).await;
+    sync_all(&server, &two).await;
+    wait_for(&two, "the first save", |s| continue_positions(s) == [300.0]).await;
+
+    watch(&two, 500.0).await;
+    wait_for(&two, "the second save", |s| {
+        continue_positions(s) == [500.0]
+    })
+    .await;
+    for _ in 0..300 {
+        if fakes.progress.rows()[0]["position_secs"] == 500.0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fakes.progress.rows()[0]["position_secs"], 500.0);
+    sync_all(&server, &one).await;
+    wait_for(&one, "the second save", |s| {
+        continue_positions(s) == [500.0]
+    })
+    .await;
+}

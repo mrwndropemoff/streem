@@ -297,6 +297,46 @@ async fn installs_the_real_cinemeta_manifest() {
     );
 }
 
+/// Creates a **profile** and makes it the active one. The library and the history belong to
+/// the active **profile**, so tests of them need one.
+async fn new_profile(core: &Core, name: &str) -> String {
+    core.send(Command::CreateProfile { name: name.into() });
+    let state = wait_for(core, "the profile", |s| {
+        s.profiles.iter().any(|p| p.name == name)
+    })
+    .await;
+    let id = state
+        .profiles
+        .iter()
+        .find(|p| p.name == name)
+        .unwrap()
+        .id
+        .clone();
+    select_profile(core, &id).await;
+    id
+}
+
+/// Makes a saved **profile** the active one, once it is loaded. The active one is not
+/// remembered between launches.
+async fn select_profile(core: &Core, id: &str) {
+    wait_for(core, "the profile is listed", |s| {
+        s.profiles.iter().any(|p| p.id == id)
+    })
+    .await;
+    core.send(Command::SelectProfile { id: id.into() });
+    wait_for(core, "the profile is active", |s| {
+        s.active_profile.as_deref() == Some(id)
+    })
+    .await;
+}
+
+/// A new `Core` on a data directory, with the **profile** `id` active.
+async fn restart(dir: &Path, id: &str) -> Core {
+    let core = start(dir);
+    select_profile(&core, id).await;
+    core
+}
+
 // ---- Home screen: catalog rows -------------------------------------------------------------
 
 use streem_core::Load;
@@ -1242,6 +1282,7 @@ async fn core_with_streams(
     let core = Core::start_with_defaults(dir.to_path_buf(), on_change, Vec::new());
     install(&core, meta, 1).await;
     install(&core, streams, 2).await;
+    new_profile(&core, "Ana").await;
     let (meta_type, meta_id) = match video_id {
         "tt1" => ("movie", "tt1"),
         _ => ("series", "tt2"),
@@ -2095,6 +2136,7 @@ async fn core_with_films(server: &MockServer, dir: &Path) -> Core {
     .await;
     let core = start(dir);
     install(&core, url, 1).await;
+    new_profile(&core, "Ana").await;
     core
 }
 
@@ -2250,14 +2292,15 @@ async fn the_library_lists_the_most_recently_added_title_first() {
 async fn the_library_survives_a_restart() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
-    {
+    let profile = {
         let core = core_with_films(&server, dir.path()).await;
         open_film(&core, "tt1").await;
         core.send(Command::AddToLibrary);
         wait_for(&core, "title in library", in_library).await;
-    }
+        core.state().active_profile.clone().unwrap()
+    };
 
-    let core = start(dir.path());
+    let core = restart(dir.path(), &profile).await;
     let state = wait_for(&core, "library loaded", |s| !s.library.is_empty()).await;
 
     assert_eq!(library_ids(&state), ["tt1"]);
@@ -2270,13 +2313,15 @@ async fn a_library_change_sent_just_before_dropping_core_is_still_saved() {
     for _round in 0..10 {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
-        {
+        let profile = {
             let core = core_with_films(&server, dir.path()).await;
             open_film(&core, "tt1").await;
+            let profile = core.state().active_profile.clone().unwrap();
             core.send(Command::AddToLibrary);
-        } // dropped straight after sending
+            profile
+        }; // dropped straight after sending
 
-        let core = start(dir.path());
+        let core = restart(dir.path(), &profile).await;
         wait_for(&core, "library loaded", |s| !s.library.is_empty()).await;
     }
 }
@@ -2349,7 +2394,7 @@ async fn watch_and_stop(core: &Core, position_secs: f64) {
 async fn stopping_saves_the_last_position_and_it_survives_a_restart() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
-    {
+    let profile = {
         let core = core_ready_to_play(&server, dir.path()).await;
         watch_and_stop(&core, 600.0).await;
         let state = wait_for(&core, "listed", |s| !s.continue_watching.is_empty()).await;
@@ -2365,9 +2410,10 @@ async fn stopping_saves_the_last_position_and_it_survives_a_restart() {
                 duration_secs: 1000.0,
             }]
         );
-    }
+        state.active_profile.clone().unwrap()
+    };
 
-    let core = start(dir.path());
+    let core = restart(dir.path(), &profile).await;
     let state = wait_for(&core, "listed after a restart", |s| {
         !s.continue_watching.is_empty()
     })
@@ -2462,7 +2508,7 @@ async fn two_episodes_of_a_series_make_one_item_the_newer_one() {
 async fn dismissing_removes_the_item_for_good() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
-    {
+    let profile = {
         let core = core_ready_to_play(&server, dir.path()).await;
         watch_and_stop(&core, 600.0).await;
         wait_for(&core, "listed", |s| !s.continue_watching.is_empty()).await;
@@ -2471,9 +2517,10 @@ async fn dismissing_removes_the_item_for_good() {
             meta_id: "tt1".into(),
         });
         wait_for(&core, "dismissed", |s| s.continue_watching.is_empty()).await;
-    }
+        core.state().active_profile.clone().unwrap()
+    };
 
-    let core = start(dir.path());
+    let core = restart(dir.path(), &profile).await;
     // The startup load is done once the addons are listed; the history comes with it.
     wait_for(&core, "loaded", |s| !s.addons.is_empty()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2484,7 +2531,7 @@ async fn dismissing_removes_the_item_for_good() {
 async fn closing_the_app_while_playing_saves_the_position() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
-    {
+    let profile = {
         let core = core_ready_to_play(&server, dir.path()).await;
         play_direct(&core).await;
         // The first report is saved at once; the second is within 5 seconds of it.
@@ -2496,9 +2543,10 @@ async fn closing_the_app_while_playing_saves_the_position() {
                 .is_some_and(|p| p.position_secs == 600.0)
         })
         .await;
-    } // dropped while playing
+        core.state().active_profile.clone().unwrap()
+    }; // dropped while playing
 
-    let core = start(dir.path());
+    let core = restart(dir.path(), &profile).await;
     let state = wait_for(&core, "listed", |s| !s.continue_watching.is_empty()).await;
     assert_eq!(state.continue_watching[0].position_secs, 600.0);
 }

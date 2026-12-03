@@ -12,8 +12,6 @@ use crate::store::{Store, StoreError};
 pub(crate) enum Kind {
     Text,
     Integer,
-    // Used by the tables of tickets 17 and 18.
-    #[allow(dead_code)]
     Real,
     Bool,
 }
@@ -65,6 +63,37 @@ pub(crate) const SYNC_TABLES: &[SyncTable] = &[
             ("audio_lang", Kind::Text),
             ("subtitle_lang", Kind::Text),
             ("updated_at", Kind::Integer),
+        ],
+    },
+    SyncTable {
+        name: "watch_progress",
+        key: &["profile_id", "video_id"],
+        columns: &[
+            ("account_id", Kind::Text),
+            ("profile_id", Kind::Text),
+            ("video_id", Kind::Text),
+            ("meta_id", Kind::Text),
+            ("meta_type", Kind::Text),
+            ("name", Kind::Text),
+            ("poster", Kind::Text),
+            ("position_secs", Kind::Real),
+            ("duration_secs", Kind::Real),
+            ("updated_at", Kind::Integer),
+            ("deleted", Kind::Bool),
+        ],
+    },
+    SyncTable {
+        name: "library_items",
+        key: &["profile_id", "meta_id"],
+        columns: &[
+            ("account_id", Kind::Text),
+            ("profile_id", Kind::Text),
+            ("meta_id", Kind::Text),
+            ("meta_type", Kind::Text),
+            ("name", Kind::Text),
+            ("poster", Kind::Text),
+            ("updated_at", Kind::Integer),
+            ("deleted", Kind::Bool),
         ],
     },
 ];

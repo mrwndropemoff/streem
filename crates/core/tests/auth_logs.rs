@@ -82,7 +82,13 @@ async fn no_log_record_holds_the_password_or_a_token() {
         .await;
     // Sync reads the table after sign-in. Served, so that wiremock does not log the unmatched
     // request with its headers.
-    for table in ["profiles", "addons", "account_settings"] {
+    for table in [
+        "profiles",
+        "addons",
+        "account_settings",
+        "watch_progress",
+        "library_items",
+    ] {
         Mock::given(method("GET"))
             .and(path(format!("/rest/v1/{table}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))

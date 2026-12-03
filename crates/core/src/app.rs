@@ -29,7 +29,7 @@ use crate::playback::{self, Links, Reported};
 use crate::posters::{self, Poster, PosterCache};
 use crate::profiles;
 use crate::settings::{self, Settings};
-use crate::store::{LOCAL_PROFILE, Store, StoreError, StoredAddon};
+use crate::store::{Store, StoreError, StoredAddon};
 use crate::{
     CatalogRow, Command, ContinueItem, Details, InstalledAddon, LibraryItem, Load, Notice,
     Playback, Profile, Search, Session, State, StreamGroup, StreamItem, StreamList, SubtitleTrack,
@@ -136,10 +136,20 @@ pub(crate) enum RowList {
 pub(crate) enum StoreOutput {
     /// After loading at startup, installing or removing an **addon**.
     Addons(AddonList),
-    /// After loading at startup, adding to or removing from the library.
-    Library(Vec<LibraryItem>),
-    /// After loading at startup, saving progress or dismissing: every saved video.
-    History(Vec<ContinueItem>),
+    /// After loading a **profile**'s library, adding to or removing from it. `written`: a row
+    /// was changed, so sync has something to send.
+    Library {
+        profile: String,
+        items: Vec<LibraryItem>,
+        written: bool,
+    },
+    /// After loading a **profile**'s history, saving progress or dismissing: every saved video
+    /// of it. `written` is as for `Library`.
+    History {
+        profile: String,
+        rows: Vec<ContinueItem>,
+        written: bool,
+    },
     /// After loading at startup.
     SettingsLoaded(Settings),
     /// After a pull changed the settings: what the store holds now.
@@ -195,8 +205,16 @@ enum StoreJob {
     Remove {
         url: String,
     },
-    Library(LibraryJob),
-    History(HistoryJob),
+    /// Reads and writes the library of this **profile**.
+    Library {
+        profile: String,
+        job: LibraryJob,
+    },
+    /// Reads and writes the watch history of this **profile**.
+    History {
+        profile: String,
+        job: HistoryJob,
+    },
     Settings(SettingsJob),
     Profile(ProfileJob),
     /// Reads and writes this **account**'s rows from now on, after deleting every row of
@@ -372,6 +390,7 @@ impl App {
                 _ => {}
             }
 
+            let profile_before = state.active_profile.clone();
             let mut to_install = Vec::new();
             // The data of the **account** signed in until now is emptied from `State`.
             let mut forget_account = false;
@@ -467,7 +486,7 @@ impl App {
                     stream_addon_urls.clear();
                     stream_links.clear();
                     state.details = None;
-                    save_progress(&jobs, state.playback.as_ref().and_then(history::progress));
+                    save_playing(&jobs, &state);
                     playback::stop(&mut state);
                 }
                 Message::Command(Command::LoadStreams { video_id }) => {
@@ -493,7 +512,7 @@ impl App {
                 }) => {
                     let leaving = state.playback.as_ref().and_then(history::progress);
                     if playback::play(&mut state, &stream_links, &addon_id, stream_index) {
-                        save_progress(&jobs, leaving);
+                        save_progress(&jobs, state.active_profile.as_deref(), leaving);
                         last_saved = None;
                         playback_generation += 1;
                         let resume = state.playback.as_ref().and_then(|playback| {
@@ -526,7 +545,7 @@ impl App {
                     playback::seek(&mut state, position_secs);
                 }
                 Message::Command(Command::StopPlayback) => {
-                    save_progress(&jobs, state.playback.as_ref().and_then(history::progress));
+                    save_playing(&jobs, &state);
                     playback::stop(&mut state);
                 }
                 Message::Command(Command::ReportPlayback(report)) => {
@@ -538,7 +557,7 @@ impl App {
                     } else {
                         None
                     };
-                    save_progress(&jobs, last);
+                    save_progress(&jobs, state.active_profile.as_deref(), last);
                     let reported = playback::report(&mut state, report);
                     if matches!(reported, Reported::PositionOnly | Reported::Changed) {
                         let now = Instant::now();
@@ -546,7 +565,7 @@ impl App {
                             && history::save_due(last_saved, now)
                         {
                             last_saved = Some(now);
-                            save_progress(&jobs, Some(item));
+                            save_progress(&jobs, state.active_profile.as_deref(), Some(item));
                         }
                     }
                     match reported {
@@ -665,6 +684,19 @@ impl App {
                     if changed.contains(&"profiles") {
                         let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
                     }
+                    // Rows of another **profile** load as the list already shown, which changes
+                    // nothing.
+                    if let Some(profile) = state.active_profile.clone() {
+                        if changed.contains(&"library_items") {
+                            let job = LibraryJob::Load;
+                            let profile = profile.clone();
+                            let _ = jobs.send(StoreJob::Library { profile, job });
+                        }
+                        if changed.contains(&"watch_progress") {
+                            let job = HistoryJob::Load;
+                            let _ = jobs.send(StoreJob::History { profile, job });
+                        }
+                    }
                     if changed.contains(&"account_settings") {
                         let _ = jobs.send(StoreJob::Settings(SettingsJob::Reload));
                     }
@@ -687,11 +719,24 @@ impl App {
                     }
                 }
                 Message::Command(Command::DismissContinue { meta_id }) => {
-                    let _ = jobs.send(StoreJob::History(HistoryJob::Dismiss { meta_id }));
+                    if let Some(profile) = state.active_profile.clone() {
+                        let job = HistoryJob::Dismiss { meta_id };
+                        let _ = jobs.send(StoreJob::History { profile, job });
+                    }
                 }
-                Message::Stored(Ok(StoreOutput::History(rows))) => {
-                    state.continue_watching = history::continue_list(&rows);
-                    saved_progress = rows;
+                Message::Stored(Ok(StoreOutput::History {
+                    profile,
+                    rows,
+                    written,
+                })) => {
+                    // The **profile** may have changed since the job was queued.
+                    if state.active_profile.as_deref() == Some(profile.as_str()) {
+                        state.continue_watching = history::continue_list(&rows);
+                        saved_progress = rows;
+                    }
+                    if written {
+                        sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
+                    }
                 }
                 // A setting changes in `State` at once, so a command right after it, such as
                 // an install, already uses it; the save follows on the disk worker.
@@ -731,8 +776,17 @@ impl App {
                         }
                     }
                 }
-                Message::Stored(Ok(StoreOutput::Library(items))) => {
-                    library::replace(&mut state, items);
+                Message::Stored(Ok(StoreOutput::Library {
+                    profile,
+                    items,
+                    written,
+                })) => {
+                    if state.active_profile.as_deref() == Some(profile.as_str()) {
+                        library::replace(&mut state, items);
+                    }
+                    if written {
+                        sync_at.get_or_insert(Instant::now() + SYNC_DEBOUNCE);
+                    }
                 }
                 Message::Stored(Ok(StoreOutput::SettingsLoaded(saved))) => {
                     // A setting changed before the startup load finished is newer.
@@ -937,6 +991,24 @@ impl App {
                 load_account(&jobs, false);
             }
 
+            if state.active_profile != profile_before {
+                // Another **profile** has other history and another library. What was shown
+                // goes at once; the answers still on their way for the one before are dropped.
+                saved_progress.clear();
+                last_saved = None;
+                state.continue_watching.clear();
+                library::replace(&mut state, Vec::new());
+                if let Some(profile) = state.active_profile.clone() {
+                    let load = StoreJob::Library {
+                        profile: profile.clone(),
+                        job: LibraryJob::Load,
+                    };
+                    let _ = jobs.send(load);
+                    let job = HistoryJob::Load;
+                    let _ = jobs.send(StoreJob::History { profile, job });
+                }
+            }
+
             if let Some(changed) = key_saved {
                 mark_skipped(&mut state.addons, &state.settings);
                 if changed {
@@ -1078,7 +1150,7 @@ impl App {
                 _ => {}
             }
         }
-        save_progress(&jobs, state.playback.as_ref().and_then(history::progress));
+        save_playing(&jobs, &state);
         drop(jobs);
         let _ = worker.await;
     }
@@ -1090,8 +1162,6 @@ impl App {
 fn load_account(jobs: &mpsc::UnboundedSender<StoreJob>, check_first_launch: bool) {
     let _ = jobs.send(StoreJob::Settings(SettingsJob::Load));
     let _ = jobs.send(StoreJob::Load { check_first_launch });
-    let _ = jobs.send(StoreJob::Library(LibraryJob::Load));
-    let _ = jobs.send(StoreJob::History(HistoryJob::Load));
     let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
 }
 
@@ -1166,22 +1236,38 @@ fn spawn_refresh(
     });
 }
 
-/// Saves how far the video playing got, if there is anything to save.
-fn save_progress(jobs: &mpsc::UnboundedSender<StoreJob>, item: Option<ContinueItem>) {
-    if let Some(item) = item {
-        let _ = jobs.send(StoreJob::History(HistoryJob::Save(item)));
+/// Saves how far the active **profile** got in a video, if there is anything to save and a
+/// **profile** to save it for.
+fn save_progress(
+    jobs: &mpsc::UnboundedSender<StoreJob>,
+    profile: Option<&str>,
+    item: Option<ContinueItem>,
+) {
+    if let (Some(profile), Some(item)) = (profile, item) {
+        let job = HistoryJob::Save(item);
+        let _ = jobs.send(StoreJob::History {
+            profile: profile.to_string(),
+            job,
+        });
     }
 }
 
+/// Saves how far the video playing now got.
+fn save_playing(jobs: &mpsc::UnboundedSender<StoreJob>, state: &State) {
+    let item = state.playback.as_ref().and_then(history::progress);
+    save_progress(jobs, state.active_profile.as_deref(), item);
+}
+
 /// The disk job for a library command, or `None` when it is ignored: adding with no ready
-/// details. Shared by the main loop and the shutdown drain, so both ignore the same commands.
+/// details, or with no active **profile**. Shared by the main loop and the shutdown drain, so both ignore the same commands.
 fn library_job(state: &State, command: Command) -> Option<StoreJob> {
+    let profile = state.active_profile.clone()?;
     let job = match command {
         Command::AddToLibrary => LibraryJob::Add(library::item_to_add(state)?),
         Command::RemoveFromLibrary { meta_id } => LibraryJob::Remove { meta_id },
         _ => return None,
     };
-    Some(StoreJob::Library(job))
+    Some(StoreJob::Library { profile, job })
 }
 
 /// The disk job that saves a settings command, with blank values made `None`. `None` for any
@@ -1499,24 +1585,44 @@ async fn store_worker(
     }
 }
 
-/// Writes the library change, if any, then reads the whole library back.
-fn run_library_job(store: &Store, job: LibraryJob) -> Result<StoreOutput, StoreError> {
+/// Writes the library change, if any, then reads the **profile**'s whole library back.
+fn run_library_job(
+    store: &Store,
+    profile: String,
+    job: LibraryJob,
+) -> Result<StoreOutput, StoreError> {
+    let written = !matches!(job, LibraryJob::Load);
     match job {
         LibraryJob::Load => {}
-        LibraryJob::Add(item) => store.add_to_library(&item)?,
-        LibraryJob::Remove { meta_id } => store.remove_from_library(&meta_id)?,
+        LibraryJob::Add(item) => store.add_to_library(&profile, &item)?,
+        LibraryJob::Remove { meta_id } => store.remove_from_library(&profile, &meta_id)?,
     }
-    Ok(StoreOutput::Library(store.list_library()?))
+    let items = store.list_library(&profile)?;
+    Ok(StoreOutput::Library {
+        profile,
+        items,
+        written,
+    })
 }
 
-/// Writes the history change, if any, then reads every saved video back.
-fn run_history_job(store: &Store, job: HistoryJob) -> Result<StoreOutput, StoreError> {
+/// Writes the history change, if any, then reads every saved video of the **profile** back.
+fn run_history_job(
+    store: &Store,
+    profile: String,
+    job: HistoryJob,
+) -> Result<StoreOutput, StoreError> {
+    let written = !matches!(job, HistoryJob::Load);
     match job {
         HistoryJob::Load => {}
-        HistoryJob::Save(item) => store.save_progress(LOCAL_PROFILE, &item)?,
-        HistoryJob::Dismiss { meta_id } => store.dismiss_progress(LOCAL_PROFILE, &meta_id)?,
+        HistoryJob::Save(item) => store.save_progress(&profile, &item)?,
+        HistoryJob::Dismiss { meta_id } => store.dismiss_progress(&profile, &meta_id)?,
     }
-    Ok(StoreOutput::History(store.list_progress(LOCAL_PROFILE)?))
+    let rows = store.list_progress(&profile)?;
+    Ok(StoreOutput::History {
+        profile,
+        rows,
+        written,
+    })
 }
 
 /// Writes the **profile** change, if any, then reads all the **profiles** back.
@@ -1553,8 +1659,8 @@ fn run_job(store: &Store, job: StoreJob) -> Result<StoreOutput, StoreError> {
         }
         StoreJob::Upsert { url, manifest_json } => store.upsert_addon(&url, &manifest_json)?,
         StoreJob::Remove { url } => store.remove_addon(&url)?,
-        StoreJob::Library(job) => return run_library_job(store, job),
-        StoreJob::History(job) => return run_history_job(store, job),
+        StoreJob::Library { profile, job } => return run_library_job(store, profile, job),
+        StoreJob::History { profile, job } => return run_history_job(store, profile, job),
         StoreJob::Settings(job) => return run_settings_job(store, job),
         StoreJob::Profile(job) => return run_profile_job(store, job),
         StoreJob::SwitchAccount { account_id } => {

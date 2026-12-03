@@ -18,8 +18,6 @@ use crate::{ContinueItem, LibraryItem, Profile};
 /// The **account** rows belong to while the sync backend is not configured, and that rows
 /// written before sign-in existed belong to.
 pub const LOCAL_ACCOUNT: &str = "local";
-/// Until **profiles** exist, every library row belongs to this **profile**.
-pub const LOCAL_PROFILE: &str = "local";
 
 /// Applied in order. The schema version is the number of entries already applied
 /// (`PRAGMA user_version`). Append new migrations at the end; never edit an old one.
@@ -101,6 +99,10 @@ const MIGRATIONS: &[&str] = &[
         dirty         INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (profile_id, video_id)
     )",
+    // 8: the history and the library of a **profile** belong to it. Rows written before
+    // **profiles** existed belong to none and go. The columns already match the remote ones.
+    "DELETE FROM watch_progress WHERE profile_id = 'local';
+     DELETE FROM library_items WHERE profile_id = 'local'",
 ];
 
 /// The tables holding an **account**'s data, emptied when another **account** signs in.
@@ -348,6 +350,7 @@ impl Store {
 
     /// Marks a **profile** as deleted. The row stays so sync can tell other devices.
     pub fn delete_profile(&self, id: &str) -> Result<(), StoreError> {
+        // shortcut: rows of deleted profiles are kept, purge them if storage grows
         self.lock().execute(
             "UPDATE profiles SET deleted = 1, dirty = 1, updated_at = MAX(?3, updated_at + 1)
              WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
@@ -570,14 +573,14 @@ impl Store {
         Ok(())
     }
 
-    /// The titles in the library (not removed ones), most recently added first.
-    pub fn list_library(&self) -> Result<Vec<LibraryItem>, StoreError> {
+    /// The titles in a **profile**'s library (not removed ones), most recently added first.
+    pub fn list_library(&self, profile_id: &str) -> Result<Vec<LibraryItem>, StoreError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
             "SELECT meta_type, meta_id, name, poster FROM library_items
              WHERE profile_id = ?1 AND deleted = 0 ORDER BY updated_at DESC, meta_id",
         )?;
-        let rows = statement.query_map(params![LOCAL_PROFILE], |row| {
+        let rows = statement.query_map(params![profile_id], |row| {
             Ok(LibraryItem {
                 meta_type: row.get(0)?,
                 meta_id: row.get(1)?,
@@ -588,10 +591,11 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Saves a title to the library, at the front. Adding a removed title brings its row back.
-    pub fn add_to_library(&self, item: &LibraryItem) -> Result<(), StoreError> {
+    /// Saves a title to a **profile**'s library, at the front. Adding a removed title brings its
+    /// row back.
+    pub fn add_to_library(&self, profile_id: &str, item: &LibraryItem) -> Result<(), StoreError> {
         let connection = self.lock();
-        let updated_at = next_library_time(&connection)?;
+        let updated_at = next_library_time(&connection, profile_id)?;
         connection.execute(
             "INSERT INTO library_items
                  (account_id, profile_id, meta_id, meta_type, name, poster,
@@ -606,7 +610,7 @@ impl Store {
                  dirty = 1",
             params![
                 self.account_id(),
-                LOCAL_PROFILE,
+                profile_id,
                 item.meta_id,
                 item.meta_type,
                 item.name,
@@ -618,13 +622,13 @@ impl Store {
     }
 
     /// Marks a title as removed from the library. The row stays so sync can tell other devices.
-    pub fn remove_from_library(&self, meta_id: &str) -> Result<(), StoreError> {
+    pub fn remove_from_library(&self, profile_id: &str, meta_id: &str) -> Result<(), StoreError> {
         let connection = self.lock();
-        let updated_at = next_library_time(&connection)?;
+        let updated_at = next_library_time(&connection, profile_id)?;
         connection.execute(
             "UPDATE library_items SET deleted = 1, dirty = 1, updated_at = ?3
              WHERE profile_id = ?1 AND meta_id = ?2 AND deleted = 0",
-            params![LOCAL_PROFILE, meta_id, updated_at],
+            params![profile_id, meta_id, updated_at],
         )?;
         Ok(())
     }
@@ -632,10 +636,10 @@ impl Store {
 
 /// The `updated_at` for a library write: now, but always later than every earlier write, so
 /// two titles added within the same millisecond still list in the order they were added.
-fn next_library_time(connection: &Connection) -> Result<i64, StoreError> {
+fn next_library_time(connection: &Connection, profile_id: &str) -> Result<i64, StoreError> {
     let latest: Option<i64> = connection.query_row(
         "SELECT MAX(updated_at) FROM library_items WHERE profile_id = ?1",
-        params![LOCAL_PROFILE],
+        params![profile_id],
         |row| row.get(0),
     )?;
     Ok(latest.map_or(now_millis(), |latest| now_millis().max(latest + 1)))
@@ -871,10 +875,10 @@ mod tests {
     #[test]
     fn adding_to_the_library_saves_a_dirty_local_row() {
         let (_dir, store) = open();
-        store.add_to_library(&film("tt1")).unwrap();
+        store.add_to_library("p1", &film("tt1")).unwrap();
 
         let (account, profile, deleted, dirty, updated_at) = library_row(&store, "tt1");
-        assert_eq!((account.as_str(), profile.as_str()), ("local", "local"));
+        assert_eq!((account.as_str(), profile.as_str()), ("local", "p1"));
         assert_eq!((deleted, dirty), (0, 1));
         assert!(
             updated_at > 1_600_000_000_000,
@@ -885,16 +889,16 @@ mod tests {
     #[test]
     fn removing_from_the_library_keeps_the_row_and_marks_it() {
         let (_dir, store) = open();
-        store.add_to_library(&film("tt1")).unwrap();
+        store.add_to_library("p1", &film("tt1")).unwrap();
         let (.., added_at) = library_row(&store, "tt1");
         store
             .lock()
             .execute("UPDATE library_items SET dirty = 0", [])
             .unwrap();
 
-        store.remove_from_library("tt1").unwrap();
+        store.remove_from_library("p1", "tt1").unwrap();
 
-        assert!(store.list_library().unwrap().is_empty());
+        assert!(store.list_library("p1").unwrap().is_empty());
         let (_, _, deleted, dirty, removed_at) = library_row(&store, "tt1");
         assert_eq!((deleted, dirty), (1, 1));
         assert!(removed_at > added_at);
@@ -903,13 +907,13 @@ mod tests {
     #[test]
     fn adding_a_removed_title_again_brings_its_row_back_at_the_front() {
         let (_dir, store) = open();
-        store.add_to_library(&film("tt1")).unwrap();
-        store.add_to_library(&film("tt2")).unwrap();
-        store.remove_from_library("tt1").unwrap();
-        store.add_to_library(&film("tt1")).unwrap();
+        store.add_to_library("p1", &film("tt1")).unwrap();
+        store.add_to_library("p1", &film("tt2")).unwrap();
+        store.remove_from_library("p1", "tt1").unwrap();
+        store.add_to_library("p1", &film("tt1")).unwrap();
 
         let ids: Vec<_> = store
-            .list_library()
+            .list_library("p1")
             .unwrap()
             .into_iter()
             .map(|item| item.meta_id)
@@ -917,6 +921,54 @@ mod tests {
         assert_eq!(ids, ["tt1", "tt2"]);
         let (_, _, deleted, dirty, _) = library_row(&store, "tt1");
         assert_eq!((deleted, dirty), (0, 1));
+    }
+
+    #[test]
+    fn a_database_from_before_profiles_loses_the_rows_of_the_local_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            // What the build before ticket 18 left: migrations 1 to 7, with rows of `local`.
+            let mut connection = Connection::open(dir.path().join("streem.db")).unwrap();
+            let transaction = connection.transaction().unwrap();
+            for sql in &MIGRATIONS[..7] {
+                transaction.execute_batch(sql).unwrap();
+            }
+            for profile in ["local", "p1"] {
+                transaction
+                    .execute(
+                        "INSERT INTO library_items
+                             (account_id, profile_id, meta_id, meta_type, name, updated_at)
+                         VALUES ('a', ?1, 'tt1', 'movie', 'Film', 1)",
+                        [profile],
+                    )
+                    .unwrap();
+                transaction
+                    .execute(
+                        "INSERT INTO watch_progress
+                             (account_id, profile_id, video_id, meta_id, meta_type, name,
+                              position_secs, duration_secs, updated_at)
+                         VALUES ('a', ?1, 'tt1', 'tt1', 'movie', 'Film', 20, 100, 1)",
+                        [profile],
+                    )
+                    .unwrap();
+            }
+            transaction.pragma_update(None, "user_version", 7).unwrap();
+            transaction.commit().unwrap();
+        }
+
+        let store = Store::open(dir.path()).unwrap();
+
+        for table in ["library_items", "watch_progress"] {
+            let profiles: Vec<String> = store
+                .lock()
+                .prepare(&format!("SELECT profile_id FROM {table}"))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(profiles, ["p1"], "{table}");
+        }
     }
 
     fn count(store: &Store, table: &str) -> i64 {
@@ -932,7 +984,7 @@ mod tests {
     fn the_first_account_empties_the_data_from_before_sign_in() {
         let (_dir, store) = open();
         store.upsert_addon("https://a/manifest.json", "{}").unwrap();
-        store.add_to_library(&film("tt1")).unwrap();
+        store.add_to_library("p1", &film("tt1")).unwrap();
         store.save_real_debrid_key(Some("KEY")).unwrap();
 
         assert!(store.switch_account("user-a").unwrap());
@@ -947,13 +999,13 @@ mod tests {
         let (_dir, store) = open();
         store.switch_account("user-a").unwrap();
         store.upsert_addon("https://a/manifest.json", "{}").unwrap();
-        store.add_to_library(&film("tt1")).unwrap();
+        store.add_to_library("p1", &film("tt1")).unwrap();
         store.save_real_debrid_key(Some("KEY")).unwrap();
 
         assert_eq!(store.list_addons().unwrap().len(), 1);
         assert_eq!(store.load_settings().unwrap().key(), Some("KEY"));
         let (account, profile, ..) = library_row(&store, "tt1");
-        assert_eq!((account.as_str(), profile.as_str()), ("user-a", "local"));
+        assert_eq!((account.as_str(), profile.as_str()), ("user-a", "p1"));
         for table in DATA_TABLES {
             let others: i64 = store
                 .lock()
@@ -984,7 +1036,7 @@ mod tests {
         let (_dir, store) = open();
         store.switch_account("user-a").unwrap();
         store.upsert_addon("https://a/manifest.json", "{}").unwrap();
-        store.add_to_library(&film("tt1")).unwrap();
+        store.add_to_library("p1", &film("tt1")).unwrap();
         store.save_languages(Some("eng"), None).unwrap();
 
         assert!(store.switch_account("user-b").unwrap());
