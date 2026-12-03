@@ -76,7 +76,7 @@ struct Joining {
 }
 
 /// The stream of `streams` that is the file of a **watch party**: the playable one with the
-/// same filename, else the one playable stream with the same name. Never "the first one": a
+/// same filename or, when the party has none, the one playable stream with the same name. Never "the first one": a
 /// wrong match puts two people on different cuts of a film.
 pub(crate) fn pick_stream(
     streams: &[StreamItem],
@@ -89,11 +89,11 @@ pub(crate) fn pick_stream(
             .enumerate()
             .filter(|(_, stream)| stream.playable)
     };
-    let same_file = filename
-        .filter(|filename| !filename.is_empty())
-        .and_then(|filename| playable().find(|(_, s)| s.filename.as_deref() == Some(filename)));
-    if let Some((index, _)) = same_file {
-        return Some(index);
+    // A party that names its file is matched by that name alone: a stream name such as "4K"
+    // says a quality, not a cut.
+    if let Some(filename) = filename.filter(|filename| !filename.is_empty()) {
+        return playable()
+            .find_map(|(i, s)| (s.filename.as_deref() == Some(filename)).then_some(i));
     }
     let mut named = playable().filter(|(_, stream)| stream.name == stream_name);
     match (named.next(), named.next()) {
@@ -641,6 +641,9 @@ mod tests {
         // No filename to go by: a name two streams share matches nothing.
         assert_eq!(pick_stream(&streams, None, "4K"), None);
         assert_eq!(pick_stream(&streams, Some(""), "4K"), None);
+        // A party that names a file never falls back to the stream name.
+        let unique_name = [stream("4K", Some("Other.mkv"), true)];
+        assert_eq!(pick_stream(&unique_name, Some("Dune.mkv"), "4K"), None);
         // A unique name matches.
         let unique = [stream("1080p", None, true), stream("4K", None, true)];
         assert_eq!(pick_stream(&unique, Some(""), "4K"), Some(1));
