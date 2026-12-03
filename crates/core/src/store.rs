@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::backend::sync::{Kind, Row, SyncTable};
 use crate::settings::Settings;
 
-use crate::{LibraryItem, Profile};
+use crate::{ContinueItem, LibraryItem, Profile};
 
 /// The **account** rows belong to while the sync backend is not configured, and that rows
 /// written before sign-in existed belong to.
@@ -84,10 +84,33 @@ const MIGRATIONS: &[&str] = &[
     // 6: `account_settings` has one row per **account**, keyed by the signed-in user id, so the
     // row of the local **account** goes. The columns already match the remote ones.
     "DELETE FROM account_settings WHERE account_id = 'local'",
+    // 7: how far each **profile** got in each video. The columns are the remote ones, plus
+    // `dirty`, which is used by sync.
+    "CREATE TABLE watch_progress (
+        account_id    TEXT    NOT NULL,
+        profile_id    TEXT    NOT NULL,
+        video_id      TEXT    NOT NULL,
+        meta_id       TEXT    NOT NULL,
+        meta_type     TEXT    NOT NULL,
+        name          TEXT    NOT NULL,
+        poster        TEXT,
+        position_secs REAL    NOT NULL,
+        duration_secs REAL    NOT NULL,
+        updated_at    INTEGER NOT NULL,
+        deleted       INTEGER NOT NULL DEFAULT 0,
+        dirty         INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id, video_id)
+    )",
 ];
 
 /// The tables holding an **account**'s data, emptied when another **account** signs in.
-const DATA_TABLES: &[&str] = &["addons", "library_items", "account_settings", "profiles"];
+const DATA_TABLES: &[&str] = &[
+    "addons",
+    "library_items",
+    "watch_progress",
+    "account_settings",
+    "profiles",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -475,6 +498,76 @@ impl Store {
         }
         transaction.commit()?;
         Ok(changed)
+    }
+
+    /// The videos of a **profile** with a saved position (not dismissed ones), most recently
+    /// watched first.
+    pub fn list_progress(&self, profile_id: &str) -> Result<Vec<ContinueItem>, StoreError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT meta_type, meta_id, video_id, name, poster, position_secs, duration_secs
+             FROM watch_progress
+             WHERE profile_id = ?1 AND deleted = 0 ORDER BY updated_at DESC, video_id",
+        )?;
+        let rows = statement.query_map(params![profile_id], |row| {
+            Ok(ContinueItem {
+                meta_type: row.get(0)?,
+                meta_id: row.get(1)?,
+                video_id: row.get(2)?,
+                name: row.get(3)?,
+                poster: row.get(4)?,
+                position_secs: row.get(5)?,
+                duration_secs: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Saves how far a **profile** got in a video. Saving a dismissed video brings its row back.
+    /// A save is always later than the one before it, even within the same millisecond, so it
+    /// wins over a position another device saved first.
+    pub fn save_progress(&self, profile_id: &str, item: &ContinueItem) -> Result<(), StoreError> {
+        self.lock().execute(
+            "INSERT INTO watch_progress
+                 (account_id, profile_id, video_id, meta_id, meta_type, name, poster,
+                  position_secs, duration_secs, updated_at, deleted, dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 1)
+             ON CONFLICT (profile_id, video_id) DO UPDATE SET
+                 meta_id = excluded.meta_id,
+                 meta_type = excluded.meta_type,
+                 name = excluded.name,
+                 poster = excluded.poster,
+                 position_secs = excluded.position_secs,
+                 duration_secs = excluded.duration_secs,
+                 updated_at = MAX(excluded.updated_at, watch_progress.updated_at + 1),
+                 deleted = 0,
+                 dirty = 1",
+            params![
+                self.account_id(),
+                profile_id,
+                item.video_id,
+                item.meta_id,
+                item.meta_type,
+                item.name,
+                item.poster,
+                item.position_secs,
+                item.duration_secs,
+                now_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Marks every saved video of a title as dismissed. The rows stay so sync can tell other
+    /// devices.
+    pub fn dismiss_progress(&self, profile_id: &str, meta_id: &str) -> Result<(), StoreError> {
+        self.lock().execute(
+            "UPDATE watch_progress
+             SET deleted = 1, dirty = 1, updated_at = MAX(?3, updated_at + 1)
+             WHERE profile_id = ?1 AND meta_id = ?2 AND deleted = 0",
+            params![profile_id, meta_id, now_millis()],
+        )?;
+        Ok(())
     }
 
     /// The titles in the library (not removed ones), most recently added first.

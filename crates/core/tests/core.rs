@@ -2327,6 +2327,182 @@ async fn a_library_change_does_not_reload_the_home_rows() {
     assert_eq!(catalog_requests, 1);
 }
 
+// ---- Watch history --------------------------------------------------------------------------
+
+fn continue_ids(state: &State) -> Vec<&str> {
+    state
+        .continue_watching
+        .iter()
+        .map(|item| item.video_id.as_str())
+        .collect()
+}
+
+/// Plays the film, reports `position_secs` of 1000 and stops. Returns once playback is gone.
+async fn watch_and_stop(core: &Core, position_secs: f64) {
+    play_direct(core).await;
+    core.send(Command::ReportPlayback(report(position_secs, 1000.0)));
+    core.send(Command::StopPlayback);
+    wait_for(core, "playback stopped", |s| s.playback.is_none()).await;
+}
+
+#[tokio::test]
+async fn stopping_saves_the_last_position_and_it_survives_a_restart() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = core_ready_to_play(&server, dir.path()).await;
+        watch_and_stop(&core, 600.0).await;
+        let state = wait_for(&core, "listed", |s| !s.continue_watching.is_empty()).await;
+        assert_eq!(
+            state.continue_watching,
+            [streem_core::ContinueItem {
+                meta_type: "movie".into(),
+                meta_id: "tt1".into(),
+                video_id: "tt1".into(),
+                name: "A Film".into(),
+                poster: None,
+                position_secs: 600.0,
+                duration_secs: 1000.0,
+            }]
+        );
+    }
+
+    let core = start(dir.path());
+    let state = wait_for(&core, "listed after a restart", |s| {
+        !s.continue_watching.is_empty()
+    })
+    .await;
+    assert_eq!(state.continue_watching[0].position_secs, 600.0);
+}
+
+#[tokio::test]
+async fn a_video_stopped_at_5_seconds_is_not_saved() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_ready_to_play(&server, dir.path()).await;
+    watch_and_stop(&core, 5.0).await;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(core.state().continue_watching.is_empty());
+}
+
+#[tokio::test]
+async fn a_finished_video_is_not_listed_and_plays_from_the_start() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_ready_to_play(&server, dir.path()).await;
+    watch_and_stop(&core, 950.0).await;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(core.state().continue_watching.is_empty());
+    let state = play_direct(&core).await;
+    assert_eq!(playback(&state).seek, None);
+}
+
+#[tokio::test]
+async fn an_ended_video_is_not_listed() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_ready_to_play(&server, dir.path()).await;
+    play_direct(&core).await;
+    core.send(Command::ReportPlayback(report(500.0, 1000.0)));
+    core.send(Command::ReportPlayback(PlaybackReport {
+        ended: true,
+        ..report(0.0, 0.0)
+    }));
+    wait_for(&core, "playback ended", |s| s.playback.is_none()).await;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(core.state().continue_watching.is_empty());
+    let state = play_direct(&core).await;
+    assert_eq!(playback(&state).seek, None);
+}
+
+#[tokio::test]
+async fn playing_a_saved_video_again_resumes_at_the_saved_position() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_ready_to_play(&server, dir.path()).await;
+    watch_and_stop(&core, 600.0).await;
+    wait_for(&core, "listed", |s| !s.continue_watching.is_empty()).await;
+
+    let state = play_direct(&core).await;
+
+    assert_eq!(playback(&state).seek.as_ref().unwrap().position_secs, 600.0);
+}
+
+#[tokio::test]
+async fn two_episodes_of_a_series_make_one_item_the_newer_one() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_with_streams(&server, dir.path(), "tt2:1:2", || {}).await;
+    serve_json(
+        &server,
+        "/one/stream/series/tt2:1:3.json",
+        200,
+        r#"{"streams": [{"name": "Torrent", "infoHash": "0123456789abcdef0123456789abcdef01234567"},
+            {"name": "Direct", "url": "https://cdn.example/files/Film.mkv"}]}"#,
+    )
+    .await;
+    watch_and_stop(&core, 400.0).await;
+    wait_for(&core, "first episode listed", |s| {
+        continue_ids(s) == ["tt2:1:2"]
+    })
+    .await;
+
+    load_streams(&core, "tt2:1:3").await;
+    watch_and_stop(&core, 300.0).await;
+    wait_for(&core, "second episode listed", |s| {
+        continue_ids(s) == ["tt2:1:3"]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dismissing_removes_the_item_for_good() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = core_ready_to_play(&server, dir.path()).await;
+        watch_and_stop(&core, 600.0).await;
+        wait_for(&core, "listed", |s| !s.continue_watching.is_empty()).await;
+
+        core.send(Command::DismissContinue {
+            meta_id: "tt1".into(),
+        });
+        wait_for(&core, "dismissed", |s| s.continue_watching.is_empty()).await;
+    }
+
+    let core = start(dir.path());
+    // The startup load is done once the addons are listed; the history comes with it.
+    wait_for(&core, "loaded", |s| !s.addons.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(core.state().continue_watching.is_empty());
+}
+
+#[tokio::test]
+async fn closing_the_app_while_playing_saves_the_position() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = core_ready_to_play(&server, dir.path()).await;
+        play_direct(&core).await;
+        // The first report is saved at once; the second is within 5 seconds of it.
+        core.send(Command::ReportPlayback(report(20.0, 1000.0)));
+        core.send(Command::ReportPlayback(report(600.0, 1000.0)));
+        wait_for(&core, "position known", |s| {
+            s.playback
+                .as_ref()
+                .is_some_and(|p| p.position_secs == 600.0)
+        })
+        .await;
+    } // dropped while playing
+
+    let core = start(dir.path());
+    let state = wait_for(&core, "listed", |s| !s.continue_watching.is_empty()).await;
+    assert_eq!(state.continue_watching[0].position_secs, 600.0);
+}
+
 // ---- Real-Debrid key placeholder ------------------------------------------------------------
 
 use streem_core::Settings;

@@ -23,15 +23,16 @@ use crate::backend::BackendConfig;
 use crate::backend::auth::{self, Account, Auth, TokenError};
 use crate::backend::rest::Rest;
 use crate::backend::sync;
+use crate::history;
 use crate::library;
 use crate::playback::{self, Links, Reported};
 use crate::posters::{self, Poster, PosterCache};
 use crate::profiles;
 use crate::settings::{self, Settings};
-use crate::store::{Store, StoreError, StoredAddon};
+use crate::store::{LOCAL_PROFILE, Store, StoreError, StoredAddon};
 use crate::{
-    CatalogRow, Command, Details, InstalledAddon, LibraryItem, Load, Notice, Playback, Profile,
-    Search, Session, State, StreamGroup, StreamItem, StreamList, SubtitleTrack,
+    CatalogRow, Command, ContinueItem, Details, InstalledAddon, LibraryItem, Load, Notice,
+    Playback, Profile, Search, Session, State, StreamGroup, StreamItem, StreamList, SubtitleTrack,
 };
 
 /// Position-only reports from the player are published at most this often.
@@ -137,6 +138,8 @@ pub(crate) enum StoreOutput {
     Addons(AddonList),
     /// After loading at startup, adding to or removing from the library.
     Library(Vec<LibraryItem>),
+    /// After loading at startup, saving progress or dismissing: every saved video.
+    History(Vec<ContinueItem>),
     /// After loading at startup.
     SettingsLoaded(Settings),
     /// After a pull changed the settings: what the store holds now.
@@ -193,6 +196,7 @@ enum StoreJob {
         url: String,
     },
     Library(LibraryJob),
+    History(HistoryJob),
     Settings(SettingsJob),
     Profile(ProfileJob),
     /// Reads and writes this **account**'s rows from now on, after deleting every row of
@@ -206,6 +210,12 @@ enum LibraryJob {
     Load,
     Add(LibraryItem),
     Remove { meta_id: String },
+}
+
+enum HistoryJob {
+    Load,
+    Save(ContinueItem),
+    Dismiss { meta_id: String },
 }
 
 enum ProfileJob {
@@ -319,6 +329,10 @@ impl App {
         let mut last_report_published: Option<Instant> = None;
         // When a held-back position must be published, if the player sends nothing before then.
         let mut held_back_until: Option<Instant> = None;
+        // Every saved video, finished ones included: what `Play` resumes from.
+        let mut saved_progress: Vec<ContinueItem> = Vec::new();
+        // When progress was last saved, for `history::save_due`.
+        let mut last_saved: Option<Instant> = None;
         // The person changed the key, or the languages, before the startup load finished;
         // the saved value it brings is then older and is not used.
         let mut key_set = false;
@@ -453,6 +467,7 @@ impl App {
                     stream_addon_urls.clear();
                     stream_links.clear();
                     state.details = None;
+                    save_progress(&jobs, state.playback.as_ref().and_then(history::progress));
                     playback::stop(&mut state);
                 }
                 Message::Command(Command::LoadStreams { video_id }) => {
@@ -476,18 +491,27 @@ impl App {
                     addon_id,
                     stream_index,
                 }) => {
-                    if playback::play(&mut state, &stream_links, &addon_id, stream_index)
-                        && let Some(playback) = &state.playback
-                    {
+                    let leaving = state.playback.as_ref().and_then(history::progress);
+                    if playback::play(&mut state, &stream_links, &addon_id, stream_index) {
+                        save_progress(&jobs, leaving);
+                        last_saved = None;
                         playback_generation += 1;
-                        start_subtitles(
-                            &client,
-                            &self.sender,
-                            &manifests,
-                            &state.settings,
-                            playback,
-                            playback_generation,
-                        );
+                        let resume = state.playback.as_ref().and_then(|playback| {
+                            history::resume_at(&saved_progress, &playback.video_id)
+                        });
+                        if let Some(position_secs) = resume {
+                            playback::seek(&mut state, position_secs);
+                        }
+                        if let Some(playback) = &state.playback {
+                            start_subtitles(
+                                &client,
+                                &self.sender,
+                                &manifests,
+                                &state.settings,
+                                playback,
+                                playback_generation,
+                            );
+                        }
                     }
                 }
                 Message::Subtitles { generation, tracks } => {
@@ -501,9 +525,31 @@ impl App {
                 Message::Command(Command::Seek { position_secs }) => {
                     playback::seek(&mut state, position_secs);
                 }
-                Message::Command(Command::StopPlayback) => playback::stop(&mut state),
+                Message::Command(Command::StopPlayback) => {
+                    save_progress(&jobs, state.playback.as_ref().and_then(history::progress));
+                    playback::stop(&mut state);
+                }
                 Message::Command(Command::ReportPlayback(report)) => {
-                    match playback::report(&mut state, report) {
+                    // The report clears what plays when the video ended or failed.
+                    let last = if report.ended {
+                        state.playback.as_ref().and_then(history::ended)
+                    } else if report.failed.is_some() {
+                        state.playback.as_ref().and_then(history::progress)
+                    } else {
+                        None
+                    };
+                    save_progress(&jobs, last);
+                    let reported = playback::report(&mut state, report);
+                    if matches!(reported, Reported::PositionOnly | Reported::Changed) {
+                        let now = Instant::now();
+                        if let Some(item) = state.playback.as_ref().and_then(history::progress)
+                            && history::save_due(last_saved, now)
+                        {
+                            last_saved = Some(now);
+                            save_progress(&jobs, Some(item));
+                        }
+                    }
+                    match reported {
                         Reported::Ignored => {}
                         Reported::Failed => {
                             let text = playback::FAILED_NOTICE.to_string();
@@ -639,6 +685,13 @@ impl App {
                     if let Some(job) = library_job(&state, command) {
                         let _ = jobs.send(job);
                     }
+                }
+                Message::Command(Command::DismissContinue { meta_id }) => {
+                    let _ = jobs.send(StoreJob::History(HistoryJob::Dismiss { meta_id }));
+                }
+                Message::Stored(Ok(StoreOutput::History(rows))) => {
+                    state.continue_watching = history::continue_list(&rows);
+                    saved_progress = rows;
                 }
                 // A setting changes in `State` at once, so a command right after it, such as
                 // an install, already uses it; the save follows on the disk worker.
@@ -864,6 +917,8 @@ impl App {
                 details_generation += 1;
                 streams_generation += 1;
                 playback_generation += 1;
+                saved_progress.clear();
+                last_saved = None;
                 held_back_until = None;
                 key_set = false;
                 languages_set = false;
@@ -995,6 +1050,10 @@ impl App {
         // disk worker to finish every queued job. Downloads still in progress are given up.
         while let Ok(message) = self.inbox.try_recv() {
             match message {
+                // The last positions the player sent are saved with what was playing.
+                Message::Command(Command::ReportPlayback(report)) => {
+                    playback::report(&mut state, report);
+                }
                 Message::Command(
                     command @ (Command::AddToLibrary | Command::RemoveFromLibrary { .. }),
                 ) => {
@@ -1019,6 +1078,7 @@ impl App {
                 _ => {}
             }
         }
+        save_progress(&jobs, state.playback.as_ref().and_then(history::progress));
         drop(jobs);
         let _ = worker.await;
     }
@@ -1031,6 +1091,7 @@ fn load_account(jobs: &mpsc::UnboundedSender<StoreJob>, check_first_launch: bool
     let _ = jobs.send(StoreJob::Settings(SettingsJob::Load));
     let _ = jobs.send(StoreJob::Load { check_first_launch });
     let _ = jobs.send(StoreJob::Library(LibraryJob::Load));
+    let _ = jobs.send(StoreJob::History(HistoryJob::Load));
     let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
 }
 
@@ -1103,6 +1164,13 @@ fn spawn_refresh(
         tokio::time::sleep(delay).await;
         AuthEvent::Refreshed(auth.access_token().await.map(drop))
     });
+}
+
+/// Saves how far the video playing got, if there is anything to save.
+fn save_progress(jobs: &mpsc::UnboundedSender<StoreJob>, item: Option<ContinueItem>) {
+    if let Some(item) = item {
+        let _ = jobs.send(StoreJob::History(HistoryJob::Save(item)));
+    }
 }
 
 /// The disk job for a library command, or `None` when it is ignored: adding with no ready
@@ -1441,6 +1509,16 @@ fn run_library_job(store: &Store, job: LibraryJob) -> Result<StoreOutput, StoreE
     Ok(StoreOutput::Library(store.list_library()?))
 }
 
+/// Writes the history change, if any, then reads every saved video back.
+fn run_history_job(store: &Store, job: HistoryJob) -> Result<StoreOutput, StoreError> {
+    match job {
+        HistoryJob::Load => {}
+        HistoryJob::Save(item) => store.save_progress(LOCAL_PROFILE, &item)?,
+        HistoryJob::Dismiss { meta_id } => store.dismiss_progress(LOCAL_PROFILE, &meta_id)?,
+    }
+    Ok(StoreOutput::History(store.list_progress(LOCAL_PROFILE)?))
+}
+
 /// Writes the **profile** change, if any, then reads all the **profiles** back.
 fn run_profile_job(store: &Store, job: ProfileJob) -> Result<StoreOutput, StoreError> {
     match job {
@@ -1476,6 +1554,7 @@ fn run_job(store: &Store, job: StoreJob) -> Result<StoreOutput, StoreError> {
         StoreJob::Upsert { url, manifest_json } => store.upsert_addon(&url, &manifest_json)?,
         StoreJob::Remove { url } => store.remove_addon(&url)?,
         StoreJob::Library(job) => return run_library_job(store, job),
+        StoreJob::History(job) => return run_history_job(store, job),
         StoreJob::Settings(job) => return run_settings_job(store, job),
         StoreJob::Profile(job) => return run_profile_job(store, job),
         StoreJob::SwitchAccount { account_id } => {

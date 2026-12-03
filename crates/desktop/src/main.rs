@@ -225,8 +225,22 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ui, |ui| match self.screen {
             Screen::Home => {
-                if let Some(item) = self.home.ui(ui, &state, &self.core) {
-                    self.open_title(item.meta_type, item.id);
+                match self.home.ui(ui, &state, &self.core) {
+                    Some(screens::home::Opened::Title(item)) => {
+                        self.open_title(item.meta_type, item.id);
+                    }
+                    Some(screens::home::Opened::Video(item)) => {
+                        // An episode opens with its streams listed. A movie's streams are asked
+                        // for by the details screen itself.
+                        let episode = item.video_id != item.meta_id;
+                        self.open_title(item.meta_type, item.meta_id);
+                        if episode {
+                            self.core.send(Command::LoadStreams {
+                                video_id: item.video_id,
+                            });
+                        }
+                    }
+                    None => {}
                 }
             }
             Screen::Library => {

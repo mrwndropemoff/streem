@@ -68,7 +68,7 @@ Sync, per-profile separation, a full history screen, marking episodes as watched
 
 ## Acceptance checks
 
-- [ ] `cargo test -p streem-core` passes, including tests (with an injected clock, no sleeping) that: reports 1 second apart cause at most one store write per 5 seconds; `StopPlayback` saves the last position; a new `Core` on the same data directory lists the item in `continue_watching`; a position at 95% is not listed; two episodes of one series produce one item, the newer; `Play` on a saved video sets `seek` to the saved position; `Play` on a finished video sets no seek; `DismissContinue` removes the item and it stays removed after a restart; a video stopped at 5 seconds is not saved.
+- [x] `cargo test -p streem-core` passes, including tests (with an injected clock, no sleeping) that: reports 1 second apart cause at most one store write per 5 seconds; `StopPlayback` saves the last position; a new `Core` on the same data directory lists the item in `continue_watching`; a position at 95% is not listed; two episodes of one series produce one item, the newer; `Play` on a saved video sets `seek` to the saved position; `Play` on a finished video sets no seek; `DismissContinue` removes the item and it stays removed after a restart; a video stopped at 5 seconds is not saved.
 - [ ] `cargo run -p streem-desktop`: play something for 30 seconds, press Escape, and see it in "Continue watching"; click it and play again, and it resumes.
 
 ## Rules
@@ -82,3 +82,8 @@ Sync, per-profile separation, a full history screen, marking episodes as watched
 - When done, tick the boxes and add a line under `## Comments` saying what you verified and how.
 
 ## Comments
+
+- Verified with `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, all passing. `crates/core/src/history.rs` unit-tests the 5-second throttle with made-up `Instant`s (no sleeping), the 90% rule, one item per title and resume. `crates/core/tests/core.rs` has a black-box test for each other acceptance case, plus ended video, closing the app while playing (mutation check: removing the final save at shutdown makes it fail). The throttle is tested on `history::save_due` because `Core` runs on its own runtime thread, where a test cannot move the clock.
+- Not verified: the `cargo run -p streem-desktop` click-through. The agent could not drive the GUI, so that box is left for a person to tick.
+- Resume reads positions kept in memory (filled by the same disk job that fills `continue_watching`), because `Core` never waits on the disk inside `Play`. A `Play` sent within milliseconds of the save that precedes it can start from 0.
+- A dismissed title does not resume until it is played and saved again.

@@ -31,7 +31,9 @@ impl LibraryScreen {
                 ui.horizontal_wrapped(|ui| {
                     for item in &state.library {
                         let poster = item.poster.as_deref();
-                        if super::poster(ui, &item.name, poster, &mut self.textures, core) {
+                        let (clicked, _) =
+                            super::poster(ui, &item.name, poster, &mut self.textures, core);
+                        if clicked {
                             opened = Some(item.clone());
                         }
                     }

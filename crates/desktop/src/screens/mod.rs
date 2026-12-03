@@ -11,7 +11,7 @@ pub mod sign_in;
 use std::collections::HashMap;
 
 use eframe::egui;
-use streem_core::{CatalogRow, Command, Core, Load, MetaPreview, Poster, State};
+use streem_core::{CatalogRow, Command, ContinueItem, Core, Load, MetaPreview, Poster, State};
 
 /// A dismissible banner at the top of the window, shown while `State.notice` is set.
 pub fn notice_banner(ui: &mut egui::Ui, state: &State, core: &Core) {
@@ -120,7 +120,9 @@ pub fn catalog_row(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for item in items {
-                            if poster(ui, &item.name, item.poster.as_deref(), textures, core) {
+                            let (clicked, _) =
+                                poster(ui, &item.name, item.poster.as_deref(), textures, core);
+                            if clicked {
                                 opened = Some(item.clone());
                             }
                         }
@@ -131,21 +133,99 @@ pub fn catalog_row(
     opened
 }
 
-/// Draws one poster with the title's name below it. Returns true when it was clicked.
+/// Draws "Continue watching": a row of posters, each with a thin bar along its bottom edge
+/// showing how far the person got, and a "×" that dismisses it. Returns the video whose poster
+/// was clicked this frame, if any.
+pub fn continue_row(
+    ui: &mut egui::Ui,
+    items: &[ContinueItem],
+    textures: &mut Textures,
+    core: &Core,
+) -> Option<ContinueItem> {
+    let mut opened = None;
+    ui.heading("Continue watching");
+    egui::ScrollArea::horizontal()
+        .id_salt("continue-row")
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for item in items {
+                    let (clicked, rect) =
+                        poster(ui, &item.name, item.poster.as_deref(), textures, core);
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let picture = poster_rect(rect);
+                    let share = if item.duration_secs > 0.0 {
+                        (item.position_secs / item.duration_secs).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(picture.left(), picture.bottom() - 4.0),
+                        picture.right_bottom(),
+                    );
+                    ui.painter()
+                        .rect_filled(bar, 0.0, egui::Color32::from_gray(30));
+                    let filled = egui::Rect::from_min_size(
+                        bar.min,
+                        egui::vec2(bar.width() * share, bar.height()),
+                    );
+                    ui.painter()
+                        .rect_filled(filled, 0.0, egui::Color32::LIGHT_RED);
+
+                    let cross = egui::Rect::from_min_size(
+                        egui::pos2(picture.right() - 26.0, picture.top() + 4.0),
+                        egui::vec2(22.0, 22.0),
+                    );
+                    let dismiss = ui
+                        .interact(
+                            cross,
+                            ui.scope_id().with(("dismiss", &item.video_id)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text("Remove from Continue watching")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().circle_filled(
+                        cross.center(),
+                        11.0,
+                        egui::Color32::from_black_alpha(180),
+                    );
+                    ui.painter().text(
+                        cross.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        egui::FontId::proportional(16.0),
+                        egui::Color32::WHITE,
+                    );
+                    if dismiss.clicked() {
+                        core.send(Command::DismissContinue {
+                            meta_id: item.meta_id.clone(),
+                        });
+                    } else if clicked {
+                        opened = Some(item.clone());
+                    }
+                }
+            });
+        });
+    opened
+}
+
+/// Draws one poster with the title's name below it. Returns whether it was clicked, and the
+/// cell it was drawn in.
 fn poster(
     ui: &mut egui::Ui,
     name: &str,
     poster_url: Option<&str>,
     textures: &mut Textures,
     core: &Core,
-) -> bool {
+) -> (bool, egui::Rect) {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(POSTER_WIDTH, POSTER_HEIGHT + NAME_HEIGHT),
         egui::Sense::click(),
     );
     // Off screen: no texture, no text and no request to the core.
     if !ui.is_rect_visible(rect) {
-        return false;
+        return (false, rect);
     }
     let picture_rect = poster_rect(rect);
 
@@ -176,9 +256,10 @@ fn poster(
         text_color,
     );
 
-    response
+    let clicked = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+        .clicked();
+    (clicked, rect)
 }
 
 /// The picture's part of a poster's cell; the name goes below it.

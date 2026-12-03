@@ -1,12 +1,20 @@
-//! The home screen: one horizontal row of posters for each catalog the **addons** offer.
+//! The home screen: "Continue watching" when there is something to continue, then one
+//! horizontal row of posters for each catalog the **addons** offer.
 //!
-//! Everything here is drawing. Rows come from `State.home` and are drawn with
-//! [`super::catalog_row`].
+//! Everything here is drawing. Rows come from `State.continue_watching` and
+//! `State.home` and are drawn with [`super::continue_row`] and [`super::catalog_row`].
 
 use eframe::egui;
-use streem_core::{Core, MetaPreview, State};
+use streem_core::{ContinueItem, Core, MetaPreview, State};
 
 use super::Textures;
+
+/// What was clicked on the home screen.
+pub enum Opened {
+    Title(MetaPreview),
+    /// A video in "Continue watching".
+    Video(ContinueItem),
+}
 
 #[derive(Default)]
 pub struct HomeScreen {
@@ -14,8 +22,8 @@ pub struct HomeScreen {
 }
 
 impl HomeScreen {
-    /// Draws the rows. Returns the title whose poster was clicked this frame, if any.
-    pub fn ui(&mut self, ui: &mut egui::Ui, state: &State, core: &Core) -> Option<MetaPreview> {
+    /// Draws the rows. Returns what was clicked this frame, if anything.
+    pub fn ui(&mut self, ui: &mut egui::Ui, state: &State, core: &Core) -> Option<Opened> {
         let mut opened = None;
         // The scroll position lives under this id, so it is still there when the person comes
         // back from the details screen.
@@ -23,6 +31,13 @@ impl HomeScreen {
             .id_salt("home")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if !state.continue_watching.is_empty() {
+                    let items = &state.continue_watching;
+                    if let Some(item) = super::continue_row(ui, items, &mut self.textures, core) {
+                        opened = Some(Opened::Video(item));
+                    }
+                    ui.add_space(12.0);
+                }
                 if state.home.is_empty() {
                     ui.label("No catalogs yet. Install an addon on the Addons screen.");
                 }
@@ -31,7 +46,7 @@ impl HomeScreen {
                     if let Some(item) =
                         super::catalog_row(ui, id_salt, row, &mut self.textures, core)
                     {
-                        opened = Some(item);
+                        opened = Some(Opened::Title(item));
                     }
                     ui.add_space(12.0);
                 }

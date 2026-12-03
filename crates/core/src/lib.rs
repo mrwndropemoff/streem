@@ -4,6 +4,7 @@
 pub mod addon;
 mod app;
 mod backend;
+mod history;
 mod library;
 mod playback;
 mod posters;
@@ -88,6 +89,11 @@ pub enum Command {
     AddToLibrary,
     /// Takes a title out of the library. Ignored when it is not there.
     RemoveFromLibrary {
+        meta_id: String,
+    },
+    /// Takes a title out of [`State::continue_watching`]: every saved position of it. Playing it
+    /// again brings it back.
+    DismissContinue {
         meta_id: String,
     },
     /// Saves the Real-Debrid key; `None` or a blank key clears it. A changed key clears or sets
@@ -187,6 +193,10 @@ impl std::fmt::Debug for Command {
                 .debug_struct("RemoveFromLibrary")
                 .field("meta_id", meta_id)
                 .finish(),
+            Command::DismissContinue { meta_id } => f
+                .debug_struct("DismissContinue")
+                .field("meta_id", meta_id)
+                .finish(),
             Command::SetRealDebridKey(key) => f
                 .debug_tuple("SetRealDebridKey")
                 .field(&format_args!("{}", hidden(key.is_some())))
@@ -265,6 +275,9 @@ pub struct State {
     /// The titles in the library, most recently added first. Empty until it is loaded from
     /// local storage at startup.
     pub library: Vec<LibraryItem>,
+    /// What to pick up again, most recently watched first: unfinished videos, one for each
+    /// title. Empty until it is loaded from local storage at startup.
+    pub continue_watching: Vec<ContinueItem>,
     /// Loaded from local storage at startup, all unset until then. A settings command changes
     /// them at once; the save follows.
     pub settings: Settings,
@@ -291,6 +304,20 @@ pub struct LibraryItem {
     pub meta_id: String,
     pub name: String,
     pub poster: Option<String>,
+}
+
+/// A video the person started and did not finish.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinueItem {
+    pub meta_type: String,
+    pub meta_id: String,
+    /// The meta id for a movie, the episode's own id for a series.
+    pub video_id: String,
+    /// As in [`Playback::title`].
+    pub name: String,
+    pub poster: Option<String>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
 }
 
 /// A title the person opened, and what its **addon** said about it.

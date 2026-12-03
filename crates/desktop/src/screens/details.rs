@@ -189,10 +189,15 @@ impl DetailsScreen {
         seasons: &[u32],
         selected: Option<&str>,
     ) -> Option<String> {
-        // The first season in the list, unless the person chose one that is still there.
+        // The season the person chose, if it is still there; else the one of the episode whose
+        // streams are shown (opened from "Continue watching"); else the first in the list.
+        let selected_season = selected
+            .and_then(|id| videos.iter().find(|video| video.id == id))
+            .and_then(|video| video.season)
+            .filter(|season| seasons.contains(season));
         let chosen = match self.season {
             Some(season) if seasons.contains(&season) => season,
-            _ => seasons[0],
+            _ => selected_season.unwrap_or(seasons[0]),
         };
         self.season = Some(chosen);
 
