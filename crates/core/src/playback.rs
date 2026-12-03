@@ -3,6 +3,7 @@
 //!
 //! Nothing here logs. A stream's link can hold a **debrid service** key.
 
+use crate::party::PartyInfo;
 use crate::{Details, Load, Playback, PlaybackReport, SeekRequest, State, SubtitleTrack};
 
 /// The notice raised when the player could not play a stream.
@@ -33,6 +34,35 @@ pub(crate) fn play(state: &mut State, links: &Links, addon_id: &str, stream_inde
     };
     state.playback = Some(playback);
     true
+}
+
+/// Starts playing the file of a **watch party** from this **profile**'s own `url`, where the
+/// party is now. What is shown about it comes from the announcement.
+pub(crate) fn join(
+    state: &mut State,
+    info: &PartyInfo,
+    url: String,
+    position_secs: f64,
+    paused: bool,
+) {
+    state.playback = Some(Playback {
+        meta_type: info.meta_type.clone(),
+        meta_id: info.meta_id.clone(),
+        video_id: info.video_id.clone(),
+        title: info.title.clone(),
+        poster: info.poster.clone(),
+        addon_id: info.addon_id.clone(),
+        stream_name: info.stream_name.clone(),
+        filename: info.filename.clone(),
+        url,
+        paused,
+        seek: None,
+        position_secs: 0.0,
+        duration_secs: 0.0,
+        buffering: false,
+        subtitles: Vec::new(),
+    });
+    seek(state, position_secs);
 }
 
 /// Adds the tracks one **addon** offers to what is playing. The caller has already checked

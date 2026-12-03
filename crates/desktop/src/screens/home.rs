@@ -5,7 +5,7 @@
 //! `State.home` and are drawn with [`super::continue_row`] and [`super::catalog_row`].
 
 use eframe::egui;
-use streem_core::{ContinueItem, Core, MetaPreview, PartySummary, State};
+use streem_core::{Command, ContinueItem, Core, MetaPreview, PartySummary, State};
 
 use super::Textures;
 
@@ -31,8 +31,25 @@ impl HomeScreen {
             .id_salt("home")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let joining = state.party.as_ref().is_some_and(|party| party.joining);
                 for party in &state.parties {
-                    ui.label(banner(party));
+                    ui.horizontal(|ui| {
+                        ui.label(banner(party));
+                        let this_one = joining
+                            && state
+                                .party
+                                .as_ref()
+                                .is_some_and(|p| p.party_id == party.party_id);
+                        if this_one {
+                            ui.spinner();
+                        }
+                        let join = ui.add_enabled(state.party.is_none(), egui::Button::new("Join"));
+                        if join.clicked() {
+                            core.send(Command::JoinParty {
+                                party_id: party.party_id.clone(),
+                            });
+                        }
+                    });
                 }
                 if !state.parties.is_empty() {
                     ui.add_space(12.0);

@@ -21,12 +21,12 @@ use crate::addon::types::{
 use crate::addon::url::{has_placeholder, templatize};
 use crate::backend::BackendConfig;
 use crate::backend::auth::{self, Account, Auth, TokenError};
-use crate::backend::realtime::{Link, Timing};
+use crate::backend::realtime::{Heard, Link, Timing};
 use crate::backend::rest::Rest;
 use crate::backend::sync;
 use crate::history;
 use crate::library;
-use crate::party::{self, Party};
+use crate::party::{self, JoinPoll, Party, PartyInfo};
 use crate::playback::{self, Links, Reported};
 use crate::posters::{self, Poster, PosterCache};
 use crate::profiles;
@@ -105,6 +105,21 @@ pub(crate) enum Message {
         generation: u64,
         devices: Vec<serde_json::Value>,
     },
+    /// One **addon** answered the request for the file of the **watch party** being joined.
+    /// Ignored when `token` is not the join in progress.
+    JoinStreams {
+        token: u64,
+        result: Result<Vec<Stream>, String>,
+    },
+    /// Another device said where it is in its **watch party**. Ignored when `generation` is not
+    /// the latest connection's.
+    Beacon {
+        generation: u64,
+        beacon: serde_json::Value,
+    },
+    /// The **watch party** has something to do by itself: a beacon to send, or a join that has
+    /// waited long enough. Sent by the task's own timer.
+    PartyDue,
     /// A sync pass finished. Its result is ignored when `generation` is not the latest one of
     /// the sign-in state, which means the person signed in, up or out since it started.
     Synced {
@@ -403,6 +418,8 @@ impl App {
             // The future is built even when the branch is off, so it needs some instant.
             let deadline = held_back_until.unwrap_or_else(Instant::now);
             let sync_deadline = sync_at.unwrap_or_else(Instant::now);
+            let party_wake = party.next_wake();
+            let party_deadline = party_wake.unwrap_or_else(Instant::now);
             let message = tokio::select! {
                 message = self.inbox.recv() => message,
                 () = tokio::time::sleep_until(deadline.into()), if held_back_until.is_some() => {
@@ -412,6 +429,9 @@ impl App {
                     Some(Message::SyncDue)
                 }
                 _ = sync_interval.tick(), if rest.is_some() => Some(Message::SyncDue),
+                () = tokio::time::sleep_until(party_deadline.into()), if party_wake.is_some() => {
+                    Some(Message::PartyDue)
+                }
                 _ = &mut self.shutdown => None,
             };
             let Some(message) = message else { break };
@@ -583,6 +603,49 @@ impl App {
                 }
                 Message::Command(Command::StartParty) => party.start(&state, playback_generation),
                 Message::Command(Command::LeaveParty) => party.leave(),
+                Message::Command(Command::JoinParty { party_id }) => {
+                    if let Some((token, info)) =
+                        party.begin_join(&state, &party_id, playback_generation)
+                    {
+                        let started = start_join(
+                            &client,
+                            &self.sender,
+                            &manifests,
+                            &state.settings,
+                            &info,
+                            token,
+                        );
+                        if let Err(text) = started {
+                            party.abort_join();
+                            state.notice = Some(notice(&mut next_notice_id, text.to_string()));
+                        }
+                    }
+                }
+                Message::JoinStreams { token, result } => {
+                    if party.is_joining(token) {
+                        let found = result.ok().and_then(|streams| {
+                            let (name, filename) = party.joining_file()?;
+                            let items: Vec<StreamItem> =
+                                streams.iter().cloned().map(stream_item).collect();
+                            let index = party::pick_stream(&items, filename.as_deref(), &name)?;
+                            stream_link(&streams[index])
+                        });
+                        match found {
+                            Some(url) => party.found(token, url, Instant::now()),
+                            None => {
+                                party.abort_join();
+                                let text = party::NO_MATCH.to_string();
+                                state.notice = Some(notice(&mut next_notice_id, text));
+                            }
+                        }
+                    }
+                }
+                Message::Beacon { generation, beacon } => {
+                    if generation == link_generation {
+                        party.hear(beacon, Instant::now());
+                    }
+                }
+                Message::PartyDue => {}
                 Message::Presence {
                     generation,
                     devices,
@@ -1100,6 +1163,34 @@ impl App {
             // The **watch party** ends with what it was about, and the websocket follows who is
             // signed in and which **profile** is in use.
             party.follow(&state, playback_generation);
+            match party.poll_join(Instant::now()) {
+                JoinPoll::Waiting => {}
+                JoinPoll::TimedOut => {
+                    let text = party::NO_RESPONSE.to_string();
+                    state.notice = Some(notice(&mut next_notice_id, text));
+                }
+                JoinPoll::Start(go) => {
+                    // Like `Play`, except that the saved position is not used.
+                    let leaving = state.playback.as_ref().and_then(history::progress);
+                    save_progress(&jobs, state.active_profile.as_deref(), leaving);
+                    last_saved = None;
+                    playback_generation += 1;
+                    playback::join(&mut state, &go.info, go.url, go.position_secs, go.paused);
+                    if let Some(playing) = &state.playback {
+                        let settings = &state.settings;
+                        let generation = playback_generation;
+                        start_subtitles(
+                            &client,
+                            &self.sender,
+                            &manifests,
+                            settings,
+                            playing,
+                            generation,
+                        );
+                    }
+                    party.joined(go.info, playback_generation);
+                }
+            }
             let wanted = current_account
                 .clone()
                 .filter(|_| state.active_profile.is_some());
@@ -1125,10 +1216,13 @@ impl App {
                             let auth = auth.clone();
                             async move { auth.access_token().await.ok() }
                         },
-                        move |devices| {
-                            let _ = sender.send(Message::Presence {
-                                generation,
-                                devices,
+                        move |heard| {
+                            let _ = sender.send(match heard {
+                                Heard::Devices(devices) => Message::Presence {
+                                    generation,
+                                    devices,
+                                },
+                                Heard::Beacon(beacon) => Message::Beacon { generation, beacon },
                             });
                         },
                     );
@@ -1139,6 +1233,11 @@ impl App {
                 link.announce(party::announcement(&own));
             }
             party.apply(&mut state);
+            if let Some(beacon) = party.beacon(&state, Instant::now())
+                && let Some((_, link)) = &link
+            {
+                link.beacon(beacon);
+            }
 
             if let Some(changed) = key_saved {
                 mark_skipped(&mut state.addons, &state.settings);
@@ -1599,6 +1698,33 @@ fn start_streams(
         });
     }
     (sources, StreamList { video_id, groups })
+}
+
+/// Asks the **addon** of a **watch party**'s file for the streams of its video, with this
+/// **profile**'s own settings, so the answer holds this **profile**'s links. The error is the
+/// text of the [`Notice`] for an **addon** that cannot be asked.
+fn start_join(
+    client: &reqwest::Client,
+    sender: &mpsc::UnboundedSender<Message>,
+    manifests: &[(String, Manifest)],
+    settings: &Settings,
+    info: &PartyInfo,
+    token: u64,
+) -> Result<(), &'static str> {
+    let (addon_url, _) = manifests
+        .iter()
+        .find(|(_, manifest)| manifest.id == info.addon_id)
+        .ok_or(party::NOT_INSTALLED)?;
+    let addon = ResolvedAddon::resolve(addon_url, settings).map_err(|_| party::NEEDS_KEY)?;
+    let client = client.clone();
+    let sender = sender.clone();
+    let (meta_type, video_id) = (info.meta_type.clone(), info.video_id.clone());
+    tokio::spawn(async move {
+        let result = fetch_streams(&client, &addon, &meta_type, &video_id).await;
+        let result = result.map_err(|error| error.to_string());
+        let _ = sender.send(Message::JoinStreams { token, result });
+    });
+    Ok(())
 }
 
 /// Asks every installed **addon** that offers `subtitles` for the playing video, all at once.

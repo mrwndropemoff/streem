@@ -171,6 +171,33 @@ async fn wait_for(core: &Core, what: &str, done: impl Fn(&State) -> bool) -> Arc
     );
 }
 
+/// Signed in as "Sam" with no addon.
+async fn signed_in(supabase: &Supabase, dir: &Path) -> Core {
+    let backend = BackendConfig {
+        url: supabase.url.clone(),
+        key: "public-key".into(),
+    };
+    let core = Core::start_with_options(dir.to_path_buf(), Some(backend), || {}, Vec::new());
+    wait_for(&core, "signed out", |s| {
+        matches!(s.session, Session::SignedOut { .. })
+    })
+    .await;
+    core.send(Command::SignIn {
+        email: "a@example.com".into(),
+        password: "pw".into(),
+    });
+    wait_for(&core, "signed in", |s| {
+        matches!(s.session, Session::SignedIn { .. })
+    })
+    .await;
+    core.send(Command::CreateProfile { name: "Sam".into() });
+    let state = wait_for(&core, "the profile", |s| !s.profiles.is_empty()).await;
+    core.send(Command::SelectProfile {
+        id: state.profiles[0].id.clone(),
+    });
+    core
+}
+
 /// Signed in as "Sam", playing "A Film".
 async fn playing(supabase: &Supabase, addons: &MockServer, dir: &Path) -> Core {
     let manifest = r#"{"id": "org.example.one", "version": "1.0.0", "name": "One",
@@ -192,29 +219,7 @@ async fn playing(supabase: &Supabase, addons: &MockServer, dir: &Path) -> Core {
             .mount(addons)
             .await;
     }
-    let backend = BackendConfig {
-        url: supabase.url.clone(),
-        key: "public-key".into(),
-    };
-    let core = Core::start_with_options(dir.to_path_buf(), Some(backend), || {}, Vec::new());
-    wait_for(&core, "signed out", |s| {
-        matches!(s.session, Session::SignedOut { .. })
-    })
-    .await;
-    core.send(Command::SignIn {
-        email: "a@example.com".into(),
-        password: "pw".into(),
-    });
-    wait_for(&core, "signed in", |s| {
-        matches!(s.session, Session::SignedIn { .. })
-    })
-    .await;
-
-    core.send(Command::CreateProfile { name: "Sam".into() });
-    let state = wait_for(&core, "the profile", |s| !s.profiles.is_empty()).await;
-    core.send(Command::SelectProfile {
-        id: state.profiles[0].id.clone(),
-    });
+    let core = signed_in(supabase, dir).await;
     core.send(Command::InstallAddon {
         url: format!("{}/one/manifest.json", addons.uri()),
     });
@@ -305,4 +310,239 @@ async fn a_party_is_announced_to_the_account_and_others_are_shown() {
             f["event"] == "presence" && f["payload"]["payload"]["party"].is_null()
         })
         .await;
+}
+
+// ---- Joining a watch party -------------------------------------------------------------------
+
+const MINE: &str = "https://mine.example/Film.mkv?key=MINE-KEY";
+
+impl Supabase {
+    /// Another device broadcasts where it is in its party.
+    fn beacon(&self, party: &str, position_secs: f64, paused: bool) {
+        let beacon = json!({
+            "party_id": party, "device_id": "other", "position_secs": position_secs,
+            "paused": paused,
+        });
+        let message = json!({
+            "topic": TOPIC, "event": "broadcast", "ref": null,
+            "payload": { "type": "broadcast", "event": "beacon", "payload": beacon },
+        });
+        let _ = self.push.send(message.to_string());
+    }
+}
+
+/// A party of "A Film" as `addon` offers it, with `filename` and `stream_name` for the file.
+fn party_of(addon: &str, filename: &str, stream_name: &str) -> Value {
+    json!({
+        "device_id": "other", "profile_id": "other", "profile_name": "Alex",
+        "party": {
+            "party_id": "x", "meta_type": "movie", "meta_id": "tt1", "video_id": "tt1",
+            "title": "A Film", "poster": null, "addon_id": addon, "filename": filename,
+            "stream_name": stream_name,
+        },
+    })
+}
+
+/// Serves an addon that offers two "Direct" streams for `tt1`, the second of them the file
+/// "Film.mkv". `path` is where its manifest is.
+async fn serve_two_streams(addons: &MockServer, base: &str) {
+    let manifest = r#"{"id": "org.example.one", "version": "1.0.0", "name": "One",
+        "types": ["movie"], "resources": ["stream"]}"#;
+    let streams = format!(
+        r#"{{"streams": [
+            {{"name": "Direct", "url": "https://mine.example/Other.mkv",
+              "behaviorHints": {{"filename": "Other.mkv"}}}},
+            {{"name": "Direct", "url": "{MINE}", "behaviorHints": {{"filename": "Film.mkv"}}}}
+        ]}}"#
+    );
+    for (request_path, body) in [
+        (format!("{base}/manifest.json"), manifest.to_string()),
+        (format!("{base}/stream/movie/tt1.json"), streams),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(request_path))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(addons)
+            .await;
+    }
+}
+
+/// Signed in as "Sam" with the addon of [`serve_two_streams`], and told of a party of `other`.
+async fn watching_from(
+    supabase: &mut Supabase,
+    addons: &MockServer,
+    dir: &Path,
+    other: Value,
+) -> Core {
+    serve_two_streams(addons, "/one").await;
+    let core = signed_in(supabase, dir).await;
+    core.send(Command::InstallAddon {
+        url: format!("{}/one/manifest.json", addons.uri()),
+    });
+    wait_for(&core, "the addon", |s| s.addons.len() == 1).await;
+    supabase
+        .frame("the join", |f| f["event"] == "phx_join")
+        .await;
+    supabase.presence(&[other]);
+    wait_for(&core, "the party", |s| !s.parties.is_empty()).await;
+    core
+}
+
+#[tokio::test]
+async fn joining_plays_my_own_link_where_the_party_is() {
+    let mut supabase = supabase().await;
+    let addons = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = party_of("org.example.one", "Film.mkv", "Direct");
+    let core = watching_from(&mut supabase, &addons, dir.path(), other).await;
+
+    core.send(Command::JoinParty {
+        party_id: "x".into(),
+    });
+    let state = wait_for(&core, "joining", |s| s.party.is_some()).await;
+    assert!(state.party.as_ref().unwrap().joining);
+    assert!(state.playback.is_none());
+    assert_eq!(state.parties.len(), 1, "the banner stays while joining");
+
+    supabase.beacon("x", 873.4, false);
+    let state = wait_for(&core, "playing", |s| s.playback.is_some()).await;
+    let playback = state.playback.as_ref().unwrap();
+    assert_eq!(playback.url, MINE);
+    assert_eq!(playback.title, "A Film");
+    assert!(!playback.paused);
+    let seek = playback.seek.as_ref().unwrap().position_secs;
+    assert!((873.4..880.0).contains(&seek), "seeks to {seek}");
+    let party = state.party.as_ref().unwrap();
+    assert!(!party.joining);
+    assert_eq!(party.members, ["Alex", "Sam"]);
+
+    // This device is now a member: it announces the party, never the link, and sends beacons.
+    let track = supabase
+        .frame("the party announced", |f| {
+            f["event"] == "presence" && !f["payload"]["payload"]["party"].is_null()
+        })
+        .await;
+    assert_eq!(track["payload"]["payload"]["party"]["party_id"], "x");
+    assert!(!track.to_string().contains("MINE-KEY"));
+    let beacon = supabase
+        .frame("a beacon", |f| f["event"] == "broadcast")
+        .await;
+    assert_eq!(beacon["payload"]["event"], "beacon");
+    assert_eq!(beacon["payload"]["payload"]["party_id"], "x");
+}
+
+#[tokio::test]
+async fn joining_a_paused_party_starts_paused_at_its_position() {
+    let mut supabase = supabase().await;
+    let addons = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = party_of("org.example.one", "Film.mkv", "Direct");
+    let core = watching_from(&mut supabase, &addons, dir.path(), other).await;
+
+    // The beacon came before the person pressed Join.
+    supabase.beacon("x", 120.0, true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    core.send(Command::JoinParty {
+        party_id: "x".into(),
+    });
+    let state = wait_for(&core, "playing", |s| s.playback.is_some()).await;
+    let playback = state.playback.as_ref().unwrap();
+    assert!(playback.paused);
+    assert_eq!(playback.seek.as_ref().unwrap().position_secs, 120.0);
+}
+
+#[tokio::test]
+async fn no_beacon_in_five_seconds_gives_a_notice_and_no_playback() {
+    let mut supabase = supabase().await;
+    let addons = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = party_of("org.example.one", "Film.mkv", "Direct");
+    let core = watching_from(&mut supabase, &addons, dir.path(), other).await;
+
+    core.send(Command::JoinParty {
+        party_id: "x".into(),
+    });
+    let state = wait_for(&core, "joining", |s| s.party.is_some()).await;
+    assert!(state.playback.is_none());
+    let state = wait_for(&core, "the notice", |s| s.notice.is_some()).await;
+    assert_eq!(
+        state.notice.as_ref().unwrap().text,
+        "The watch party is not responding."
+    );
+    assert!(state.party.is_none() && state.playback.is_none());
+}
+
+#[tokio::test]
+async fn a_party_whose_file_cannot_be_found_gives_a_notice() {
+    for (other, text) in [
+        (
+            party_of("org.example.missing", "Film.mkv", "Direct"),
+            "This watch party uses an addon that is not installed.",
+        ),
+        (
+            // Two "Direct" streams and no such filename: no safe match.
+            party_of("org.example.one", "Another.mkv", "Direct"),
+            "Could not find the same file for this profile.",
+        ),
+    ] {
+        let mut supabase = supabase().await;
+        let addons = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let core = watching_from(&mut supabase, &addons, dir.path(), other).await;
+        core.send(Command::JoinParty {
+            party_id: "x".into(),
+        });
+        let state = wait_for(&core, "the notice", |s| s.notice.is_some()).await;
+        assert_eq!(state.notice.as_ref().unwrap().text, text);
+        assert!(state.party.is_none() && state.playback.is_none());
+    }
+}
+
+#[tokio::test]
+async fn the_streams_are_asked_with_my_key_and_without_one_the_addon_is_skipped() {
+    let mut supabase = supabase().await;
+    let addons = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    serve_two_streams(&addons, "/key=MYKEY").await;
+    let core = signed_in(&supabase, dir.path()).await;
+    core.send(Command::SetRealDebridKey(Some("MYKEY".into())));
+    core.send(Command::InstallAddon {
+        url: format!("{}/key={{real_debrid_key}}/manifest.json", addons.uri()),
+    });
+    wait_for(&core, "the addon", |s| s.addons.len() == 1).await;
+    supabase
+        .frame("the join", |f| f["event"] == "phx_join")
+        .await;
+    supabase.presence(&[party_of("org.example.one", "Film.mkv", "Direct")]);
+    wait_for(&core, "the party", |s| !s.parties.is_empty()).await;
+
+    core.send(Command::JoinParty {
+        party_id: "x".into(),
+    });
+    supabase.beacon("x", 5.0, false);
+    wait_for(&core, "playing", |s| s.playback.is_some()).await;
+    let paths: Vec<String> = addons
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_string())
+        .collect();
+    assert!(paths.contains(&"/key=MYKEY/stream/movie/tt1.json".to_string()));
+
+    // Without the key the addon is skipped, and so is joining.
+    core.send(Command::StopPlayback);
+    wait_for(&core, "stopped", |s| s.playback.is_none()).await;
+    core.send(Command::SetRealDebridKey(None));
+    wait_for(&core, "no key", |s| s.settings.key().is_none()).await;
+    wait_for(&core, "the party again", |s| !s.parties.is_empty()).await;
+    core.send(Command::JoinParty {
+        party_id: "x".into(),
+    });
+    let state = wait_for(&core, "the notice", |s| s.notice.is_some()).await;
+    assert_eq!(
+        state.notice.as_ref().unwrap().text,
+        "This profile needs a Real-Debrid key to join."
+    );
+    assert!(state.party.is_none() && state.playback.is_none());
 }

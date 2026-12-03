@@ -11,7 +11,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, interval_at, sleep};
 use tokio_tungstenite::connect_async;
@@ -36,17 +36,26 @@ impl Timing {
     };
 }
 
+/// What the channel tells this device.
+pub(crate) enum Heard {
+    /// The presence of every device in the channel, this one included, whenever it changes, and
+    /// an empty list each time the connection is lost.
+    Devices(Vec<Value>),
+    /// The payload of a `beacon` event another device broadcast.
+    Beacon(Value),
+}
+
 /// The open (or reopening) connection. Dropping it closes the socket.
 pub(crate) struct Link {
     presence: watch::Sender<Value>,
+    beacons: mpsc::UnboundedSender<Value>,
     task: JoinHandle<()>,
 }
 
 impl Link {
     /// Connects in the background and keeps the connection up, joining again after every drop.
-    /// `announce` is this device's presence, as JSON. `on_devices` hears the presence of every
-    /// device in the channel, this one included, whenever it changes, and an empty list each
-    /// time the connection is lost. `token` gives a valid access token, or `None`.
+    /// `announce` is this device's presence, as JSON. `on_heard` hears what the channel tells.
+    /// `token` gives a valid access token, or `None`.
     pub(crate) fn start<T, F>(
         config: &BackendConfig,
         account_id: &str,
@@ -54,13 +63,14 @@ impl Link {
         announce: Value,
         timing: Timing,
         token: T,
-        on_devices: impl Fn(Vec<Value>) + Send + Sync + 'static,
+        on_heard: impl Fn(Heard) + Send + Sync + 'static,
     ) -> Link
     where
         T: Fn() -> F + Send + Sync + 'static,
         F: Future<Output = Option<String>> + Send,
     {
         let (presence, watched) = watch::channel(announce);
+        let (beacons, mut outbox) = mpsc::unbounded_channel();
         let channel = Channel {
             url: websocket_url(config),
             topic: format!("realtime:account:{account_id}"),
@@ -70,15 +80,28 @@ impl Link {
         let task = tokio::spawn(async move {
             let mut retry = timing.first_retry;
             loop {
-                if channel.session(&token, &watched, &on_devices).await {
+                if channel
+                    .session(&token, &watched, &mut outbox, &on_heard)
+                    .await
+                {
                     retry = timing.first_retry;
                 }
-                on_devices(Vec::new());
+                on_heard(Heard::Devices(Vec::new()));
                 sleep(retry).await;
                 retry = (retry * 2).min(timing.max_retry);
             }
         });
-        Link { presence, task }
+        Link {
+            presence,
+            beacons,
+            task,
+        }
+    }
+
+    /// Broadcasts a `beacon` event to the other devices. Dropped while not connected: a beacon
+    /// that is late is of no use.
+    pub(crate) fn beacon(&self, payload: Value) {
+        let _ = self.beacons.send(payload);
     }
 
     /// Announces this device's presence again, when it differs from the last one.
@@ -121,13 +144,16 @@ impl Channel {
         &self,
         token: &T,
         announce: &watch::Receiver<Value>,
-        on_devices: &impl Fn(Vec<Value>),
+        outbox: &mut mpsc::UnboundedReceiver<Value>,
+        on_heard: &impl Fn(Heard),
     ) -> bool
     where
         T: Fn() -> F,
         F: Future<Output = Option<String>>,
     {
         let mut announce = announce.clone();
+        // Whatever was queued while disconnected is stale.
+        while outbox.try_recv().is_ok() {}
         let Some(mut access) = token().await else {
             return false;
         };
@@ -185,12 +211,16 @@ impl Channel {
                         Some("phx_close" | "phx_error") => return joined,
                         Some("presence_state") => {
                             roster.replace(&message["payload"]);
-                            on_devices(roster.devices());
+                            on_heard(Heard::Devices(roster.devices()));
                             None
                         }
                         Some("presence_diff") => {
                             roster.apply(&message["payload"]);
-                            on_devices(roster.devices());
+                            on_heard(Heard::Devices(roster.devices()));
+                            None
+                        }
+                        Some("broadcast") if message["payload"]["event"] == "beacon" => {
+                            on_heard(Heard::Beacon(message["payload"]["payload"].clone()));
                             None
                         }
                         _ => None,
@@ -218,6 +248,10 @@ impl Channel {
                 Ok(()) = announce.changed(), if joined => {
                     Some(track(&self.topic, announce.borrow_and_update().clone(), &mut frame))
                 }
+                Some(beacon) = outbox.recv() => joined.then(|| {
+                    let payload = json!({ "type": "broadcast", "event": "beacon", "payload": beacon });
+                    frame(&self.topic, "broadcast", payload).1
+                }),
             };
             if let Some(outgoing) = outgoing
                 && socket.send(outgoing).await.is_err()
@@ -360,7 +394,11 @@ mod tests {
             json!({ "device_id": "dev" }),
             FAST,
             || async { Some("token-1".to_string()) },
-            move |devices| record.lock().unwrap().push(devices),
+            move |heard| {
+                if let Heard::Devices(devices) = heard {
+                    record.lock().unwrap().push(devices);
+                }
+            },
         );
 
         let (connection, join) = frames.recv().await.unwrap();

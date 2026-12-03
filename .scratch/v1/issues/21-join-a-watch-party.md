@@ -75,9 +75,9 @@ Play, pause and seek applying to everyone, and catching up (ticket 22). Until th
 
 ## Acceptance checks
 
-- [ ] `cargo test -p streem-core` passes, including tests of the matching function that: an equal `filename` wins even when another stream shares the `name`; with an empty party `filename`, a unique equal `name` matches; two streams with that `name` and no filename match give no match; an unplayable stream is never chosen.
-- [ ] Tests of the join flow, with a `wiremock` **addon** and a fake realtime transport, that: a successful join sets `playback` with the joiner's own link (not anything from presence), `seek` at the beacon's estimated position and the beacon's paused state; a paused beacon gives a position that does not advance with time; no beacon within 5 seconds gives the "not responding" notice and no playback; a missing **addon**, a skipped **addon** and an unmatched file each give their notice; after joining, the outgoing presence carries the `party` block; the stream request used the joiner's resolved key.
-- [ ] A test that beacons are sent every 2 seconds only while in a party, using an injected clock.
+- [x] `cargo test -p streem-core` passes, including tests of the matching function that: an equal `filename` wins even when another stream shares the `name`; with an empty party `filename`, a unique equal `name` matches; two streams with that `name` and no filename match give no match; an unplayable stream is never chosen.
+- [x] Tests of the join flow, with a `wiremock` **addon** and a fake realtime transport, that: a successful join sets `playback` with the joiner's own link (not anything from presence), `seek` at the beacon's estimated position and the beacon's paused state; a paused beacon gives a position that does not advance with time; no beacon within 5 seconds gives the "not responding" notice and no playback; a missing **addon**, a skipped **addon** and an unmatched file each give their notice; after joining, the outgoing presence carries the `party` block; the stream request used the joiner's resolved key.
+- [x] A test that beacons are sent every 2 seconds only while in a party, using an injected clock.
 - [ ] `cargo run -p streem-desktop` twice with two `STREEM_DATA_DIR` values, same **account**, two **profiles**: start a **watch party** in one, press Join in the other, and the same title opens within a few seconds at about the same position.
 
 ## Rules
@@ -91,3 +91,7 @@ Play, pause and seek applying to everyone, and catching up (ticket 22). Until th
 - When done, tick the boxes and add a line under `## Comments` saying what you verified and how.
 
 ## Comments
+
+- Verified: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass. Matching is unit-tested in `party.rs` (`pick_stream`); the join flow in `crates/core/tests/party.rs` against a `wiremock` addon and the hand-made websocket server; the 2-second beacons with injected `Instant`s in `party.rs`.
+- Not verified: the last box (two `cargo run -p streem-desktop` copies on one account) needs a display, libmpv and the real Supabase project, so it is left unticked.
+- Decisions: with a non-empty party `filename` that no stream has, matching falls through to a unique `stream_name` (the ticket's "otherwise"). The 5-second wait for a beacon starts once the file is found, and a beacon already held (at most 6 seconds old) counts. Another playback starting, or the profile changing, cancels a join. `main.rs` needed no change: it already shows the player whenever `State.playback` is set. Beacons need no new Supabase policy: the ticket 20 policies cover every message on the account channel.

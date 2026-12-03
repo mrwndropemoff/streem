@@ -157,6 +157,14 @@ pub enum Command {
     /// Leaves the **watch party** this device is in. Stopping or ending the video, starting
     /// another one, switching **profile** and signing out leave it too.
     LeaveParty,
+    /// Joins a **watch party** of [`State::parties`]: plays the same file, through this
+    /// **profile**'s own key, where the party is now. [`ActiveParty::joining`] is true until
+    /// it plays; if the file cannot be found, or no member answers, a [`Notice`] says so and
+    /// nothing changes. Ignored unless it is in [`State::parties`] and this device is neither
+    /// in a **watch party** nor joining one.
+    JoinParty {
+        party_id: String,
+    },
 }
 
 // By hand, so that no `{:?}` of a command, in a log or a failed test, can print the key or a
@@ -265,6 +273,10 @@ impl std::fmt::Debug for Command {
             Command::SyncNow => f.write_str("SyncNow"),
             Command::StartParty => f.write_str("StartParty"),
             Command::LeaveParty => f.write_str("LeaveParty"),
+            Command::JoinParty { party_id } => f
+                .debug_struct("JoinParty")
+                .field("party_id", party_id)
+                .finish(),
         }
     }
 }
@@ -347,6 +359,8 @@ pub struct ActiveParty {
     /// The names of the **profiles** in it, sorted. While the channel cannot be reached, only
     /// this device's.
     pub members: Vec<String>,
+    /// True from [`Command::JoinParty`] until the video plays.
+    pub joining: bool,
 }
 
 /// One viewer under an **account**.
