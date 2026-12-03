@@ -97,6 +97,7 @@ impl Drop for Link {
     }
 }
 
+// shortcut: plain `ws://` is accepted for a `http://` project address (the tests' local server), refuse it outside tests if the app ever ships with a configurable address
 fn websocket_url(config: &BackendConfig) -> String {
     let base = match config.url.split_once("://") {
         Some(("http", rest)) => format!("ws://{rest}"),
@@ -195,6 +196,8 @@ impl Channel {
                         _ => None,
                     }
                 }
+                // shortcut: the heartbeat's reply is not checked, so a silently dead socket is only
+                // noticed when a write fails; track the reply and reconnect when it is missing.
                 _ = heartbeat.tick() => {
                     // Also the moment to hand the server a refreshed access token.
                     let refreshed = match token().await {
