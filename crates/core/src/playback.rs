@@ -3,7 +3,7 @@
 //!
 //! Nothing here logs. A stream's link can hold a **debrid service** key.
 
-use crate::party::PartyInfo;
+use crate::party::{Action, PartyInfo};
 use crate::{Details, Load, Playback, PlaybackReport, SeekRequest, State, SubtitleTrack};
 
 /// The notice raised when the player could not play a stream.
@@ -149,6 +149,25 @@ pub(crate) fn seek(state: &mut State, position_secs: f64) {
     let id = playback.seek.as_ref().map_or(0, |seek| seek.id) + 1;
     playback.seek = Some(SeekRequest { id, position_secs });
     playback.position_secs = position_secs;
+}
+
+/// More than this far from the sender, a received pause also moves this device to it.
+const PAUSE_SNAP_SECS: f64 = 1.0;
+
+/// Applies a pause, play or seek another member of the **watch party** made, through the same
+/// functions the local commands use. Nothing is sent from here: it is never broadcast again.
+pub(crate) fn apply_party_control(state: &mut State, action: Action, position_secs: f64) {
+    match action {
+        Action::Play => set_paused(state, false),
+        Action::Pause => {
+            set_paused(state, true);
+            let here = state.playback.as_ref().map(|p| p.position_secs);
+            if here.is_some_and(|here| (here - position_secs).abs() > PAUSE_SNAP_SECS) {
+                seek(state, position_secs);
+            }
+        }
+        Action::Seek => seek(state, position_secs),
+    }
 }
 
 pub(crate) fn stop(state: &mut State) {

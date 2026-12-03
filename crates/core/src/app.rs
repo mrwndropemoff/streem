@@ -26,7 +26,7 @@ use crate::backend::rest::Rest;
 use crate::backend::sync;
 use crate::history;
 use crate::library;
-use crate::party::{self, JoinPoll, Party, PartyInfo};
+use crate::party::{self, Action, JoinPoll, Party, PartyInfo};
 use crate::playback::{self, Links, Reported};
 use crate::posters::{self, Poster, PosterCache};
 use crate::profiles;
@@ -116,6 +116,12 @@ pub(crate) enum Message {
     Beacon {
         generation: u64,
         beacon: serde_json::Value,
+    },
+    /// Another device paused, played or sought in its **watch party**. Ignored when
+    /// `generation` is not the latest connection's.
+    Control {
+        generation: u64,
+        control: serde_json::Value,
     },
     /// The **watch party** has something to do by itself: a beacon to send, or a join that has
     /// waited long enough. Sent by the task's own timer.
@@ -642,7 +648,17 @@ impl App {
                 }
                 Message::Beacon { generation, beacon } => {
                     if generation == link_generation {
-                        party.hear(beacon, Instant::now());
+                        let now = Instant::now();
+                        party.hear(beacon, now);
+                        party.catch_up(&mut state, now);
+                    }
+                }
+                Message::Control {
+                    generation,
+                    control,
+                } => {
+                    if generation == link_generation {
+                        party.hear_control(&mut state, control, Instant::now());
                     }
                 }
                 Message::PartyDue => {}
@@ -656,9 +672,22 @@ impl App {
                 }
                 Message::Command(Command::SetPaused(paused)) => {
                     playback::set_paused(&mut state, paused);
+                    let action = if paused { Action::Pause } else { Action::Play };
+                    if let Some(control) = party.sent(&state, action, Instant::now())
+                        && let Some((_, link)) = &link
+                    {
+                        link.broadcast("control", control);
+                    }
                 }
                 Message::Command(Command::Seek { position_secs }) => {
                     playback::seek(&mut state, position_secs);
+                    // `seek` ignores NaN, so nothing moved and there is nothing to tell.
+                    if !position_secs.is_nan()
+                        && let Some(control) = party.sent(&state, Action::Seek, Instant::now())
+                        && let Some((_, link)) = &link
+                    {
+                        link.broadcast("control", control);
+                    }
                 }
                 Message::Command(Command::StopPlayback) => {
                     save_playing(&jobs, &state);
@@ -675,6 +704,7 @@ impl App {
                     };
                     save_progress(&jobs, state.active_profile.as_deref(), last);
                     let reported = playback::report(&mut state, report);
+                    party.catch_up(&mut state, Instant::now());
                     if matches!(reported, Reported::PositionOnly | Reported::Changed) {
                         let now = Instant::now();
                         if let Some(item) = state.playback.as_ref().and_then(history::progress)
@@ -1223,6 +1253,10 @@ impl App {
                                     devices,
                                 },
                                 Heard::Beacon(beacon) => Message::Beacon { generation, beacon },
+                                Heard::Control(control) => Message::Control {
+                                    generation,
+                                    control,
+                                },
                             });
                         },
                     );
@@ -1236,7 +1270,7 @@ impl App {
             if let Some(beacon) = party.beacon(&state, Instant::now())
                 && let Some((_, link)) = &link
             {
-                link.beacon(beacon);
+                link.broadcast("beacon", beacon);
             }
 
             if let Some(changed) = key_saved {

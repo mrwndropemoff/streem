@@ -11,12 +11,20 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::playback;
 use crate::{ActiveParty, PartySummary, State, StreamItem};
 
 /// How often a member says where it is.
 const BEACON_EVERY: Duration = Duration::from_secs(2);
 /// A beacon older than this is not used.
 const BEACON_MAX_AGE: Duration = Duration::from_secs(6);
+/// A member this far ahead of this device is caught up with.
+const CATCH_UP_GAP_SECS: f64 = 2.0;
+/// At most one catch-up seek in this time, so a weak connection does not loop.
+const CATCH_UP_EVERY: Duration = Duration::from_secs(5);
+/// After a control, beacons are not taken for this long: those already on their way were sent
+/// before their sender heard of it, and would drag this device back to where it was.
+const CONTROL_SETTLE: Duration = Duration::from_secs(1);
 /// How long a joiner waits for a beacon once it knows which file to play.
 const BEACON_WAIT: Duration = Duration::from_secs(5);
 
@@ -46,6 +54,26 @@ pub(crate) struct Beacon {
     pub(crate) device_id: String,
     pub(crate) position_secs: f64,
     pub(crate) paused: bool,
+}
+
+/// What a member did to the shared playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Action {
+    Play,
+    Pause,
+    Seek,
+}
+
+/// A pause, play or seek by a member of a **watch party**, as it is broadcast. Anyone may
+/// control it: there is no host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Control {
+    pub(crate) party_id: String,
+    pub(crate) device_id: String,
+    pub(crate) action: Action,
+    /// Where the sender is; for a seek, where it is going.
+    pub(crate) position_secs: f64,
 }
 
 /// Where to start playing to join a **watch party**, once everything is known.
@@ -131,6 +159,10 @@ pub(crate) struct Party {
     beacons: HashMap<String, (Beacon, Instant)>,
     /// When this device last sent a beacon, while it is in a **watch party**.
     last_beacon: Option<Instant>,
+    /// When this device last jumped forward to rejoin the others.
+    last_catch_up: Option<Instant>,
+    /// When the latest control, sent or received, happened.
+    last_control: Option<Instant>,
     joining: Option<Joining>,
     join_count: u64,
 }
@@ -144,6 +176,8 @@ impl Party {
             seen: Vec::new(),
             beacons: HashMap::new(),
             last_beacon: None,
+            last_catch_up: None,
+            last_control: None,
             joining: None,
             join_count: 0,
         }
@@ -270,11 +304,87 @@ impl Party {
         let Ok(beacon) = serde_json::from_value::<Beacon>(value) else {
             return;
         };
-        if beacon.device_id != self.device_id && beacon.position_secs.is_finite() {
+        let settling = self
+            .last_control
+            .is_some_and(|at| now.saturating_duration_since(at) < CONTROL_SETTLE);
+        if beacon.device_id != self.device_id && beacon.position_secs.is_finite() && !settling {
             self.beacons.insert(beacon.device_id.clone(), (beacon, now));
         }
         self.beacons
             .retain(|_, (_, at)| now.saturating_duration_since(*at) <= BEACON_MAX_AGE);
+    }
+
+    /// The control to broadcast for what this device's own person just did to the playback:
+    /// only while in a **watch party**. The position is where the playback now is.
+    pub(crate) fn sent(&mut self, state: &State, action: Action, now: Instant) -> Option<Value> {
+        let ((info, _), playback) = self.mine.as_ref().zip(state.playback.as_ref())?;
+        let control = Control {
+            party_id: info.party_id.clone(),
+            device_id: self.device_id.clone(),
+            action,
+            position_secs: playback.position_secs,
+        };
+        self.controlled(now);
+        Some(json!(control))
+    }
+
+    /// Applies a control another member broadcast. One for another **watch party**, or from
+    /// this device, is skipped.
+    pub(crate) fn hear_control(&mut self, state: &mut State, value: Value, now: Instant) {
+        let Ok(control) = serde_json::from_value::<Control>(value) else {
+            return;
+        };
+        let ours = self
+            .mine
+            .as_ref()
+            .is_some_and(|(i, _)| i.party_id == control.party_id);
+        if !ours || control.device_id == self.device_id || !control.position_secs.is_finite() {
+            return;
+        }
+        playback::apply_party_control(state, control.action, control.position_secs);
+        self.controlled(now);
+    }
+
+    /// After any control: what the others last said is out of date, and a beacon is due now.
+    fn controlled(&mut self, now: Instant) {
+        self.last_control = Some(now);
+        self.beacons.clear();
+        self.last_beacon = None;
+    }
+
+    /// Jumps forward to the furthest-ahead member that is playing, when this device is playing
+    /// and more than `CATCH_UP_GAP_SECS` behind it. Never backwards, and not more than once
+    /// in `CATCH_UP_EVERY`. Sends nothing: it is not a control.
+    pub(crate) fn catch_up(&mut self, state: &mut State, now: Instant) {
+        let (Some((info, _)), Some(playback)) = (&self.mine, &state.playback) else {
+            return;
+        };
+        if playback.paused || playback.buffering {
+            return;
+        }
+        let waited = self
+            .last_catch_up
+            .is_none_or(|last| now.saturating_duration_since(last) >= CATCH_UP_EVERY);
+        let ahead = self
+            .beacons
+            .values()
+            .filter(|(beacon, _)| beacon.party_id == info.party_id && !beacon.paused)
+            .map(|(beacon, at)| {
+                (
+                    beacon.position_secs.max(0.0),
+                    now.saturating_duration_since(*at),
+                )
+            })
+            .filter(|(_, age)| *age <= BEACON_MAX_AGE)
+            .map(|(position, age)| position + age.as_secs_f64())
+            .max_by(f64::total_cmp);
+        if let Some(target) = ahead
+            && waited
+            && target > playback.position_secs + CATCH_UP_GAP_SECS
+        {
+            self.last_catch_up = Some(now);
+            playback::seek(state, target);
+        }
     }
 
     /// Where the newest beacon of a **watch party** says it is now, and whether it is paused.
@@ -747,5 +857,211 @@ mod tests {
         other.active_profile = None;
         party.follow(&other, 4);
         assert!(party.joining.is_none());
+    }
+
+    /// A device in a **watch party** playing at `position`, and the party's id.
+    fn member(position: f64) -> (Party, State, String) {
+        let mut state = state(true);
+        state.playback.as_mut().unwrap().position_secs = position;
+        let mut party = Party::new("me".into());
+        party.start(&state, 1);
+        let id = party.presence(&state).unwrap().party.unwrap().party_id;
+        (party, state, id)
+    }
+
+    fn control(device: &str, party: &str, action: &str, position_secs: f64) -> Value {
+        json!({
+            "party_id": party, "device_id": device, "action": action,
+            "position_secs": position_secs,
+        })
+    }
+
+    /// The latest seek asked for: its `id` and position. `(0, 0.0)` when none.
+    fn seek_of(state: &State) -> (u64, f64) {
+        let seek = state.playback.as_ref().unwrap().seek.as_ref();
+        seek.map_or((0, 0.0), |seek| (seek.id, seek.position_secs))
+    }
+
+    #[test]
+    fn a_local_pause_or_seek_is_broadcast_only_inside_a_party() {
+        let (mut party, mut state, id) = member(873.4);
+        playback::set_paused(&mut state, true);
+        let sent = party.sent(&state, Action::Pause, Instant::now()).unwrap();
+        assert_eq!(sent, control("me", &id, "pause", 873.4));
+
+        playback::seek(&mut state, 20.0);
+        let sent = party.sent(&state, Action::Seek, Instant::now()).unwrap();
+        assert_eq!(sent, control("me", &id, "seek", 20.0));
+
+        party.leave();
+        assert!(party.sent(&state, Action::Pause, Instant::now()).is_none());
+        assert!(
+            Party::new("me".into())
+                .sent(&state, Action::Play, Instant::now())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_received_pause_stops_here_and_moves_here_only_when_far_away() {
+        let (mut party, mut state, id) = member(100.0);
+        party.hear_control(
+            &mut state,
+            control("d1", &id, "pause", 103.0),
+            Instant::now(),
+        );
+        assert!(state.playback.as_ref().unwrap().paused);
+        assert_eq!(seek_of(&state), (1, 103.0));
+
+        let (mut party, mut state, id) = member(100.0);
+        party.hear_control(
+            &mut state,
+            control("d1", &id, "pause", 100.5),
+            Instant::now(),
+        );
+        assert!(state.playback.as_ref().unwrap().paused);
+        assert_eq!(seek_of(&state).0, 0);
+    }
+
+    #[test]
+    fn a_received_play_resumes_and_a_received_seek_keeps_the_paused_state() {
+        let (mut party, mut state, id) = member(100.0);
+        playback::set_paused(&mut state, true);
+        party.hear_control(
+            &mut state,
+            control("d1", &id, "seek", 500.0),
+            Instant::now(),
+        );
+        assert!(state.playback.as_ref().unwrap().paused);
+        assert_eq!(seek_of(&state), (1, 500.0));
+
+        party.hear_control(
+            &mut state,
+            control("d1", &id, "play", 500.0),
+            Instant::now(),
+        );
+        assert!(!state.playback.as_ref().unwrap().paused);
+    }
+
+    #[test]
+    fn a_control_of_another_party_or_of_this_device_is_ignored() {
+        let (mut party, mut state, id) = member(100.0);
+        let before = state.clone();
+        party.hear_control(
+            &mut state,
+            control("d1", "other", "pause", 100.0),
+            Instant::now(),
+        );
+        party.hear_control(
+            &mut state,
+            control("me", &id, "pause", 100.0),
+            Instant::now(),
+        );
+        party.hear_control(&mut state, json!({ "garbage": true }), Instant::now());
+        assert_eq!(state, before);
+
+        // Not in a party at all.
+        Party::new("me".into()).hear_control(
+            &mut state,
+            control("d1", &id, "pause", 100.0),
+            Instant::now(),
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn a_control_makes_a_beacon_due_at_once_and_beacons_in_flight_are_not_taken() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (mut party, mut state, id) = member(100.0);
+        assert!(party.beacon(&state, t0).is_some());
+        assert!(party.beacon(&state, t0).is_none());
+        party.hear(beacon("d1", &id, 500.0, false), t0);
+
+        party.hear_control(&mut state, control("d1", &id, "seek", 10.0), at(100));
+        assert!(party.beacon(&state, at(100)).is_some());
+        // Beacons from before the seek, stored or still on their way, say nothing about where
+        // the others are now.
+        party.hear(beacon("d2", &id, 500.0, false), at(600));
+        party.catch_up(&mut state, at(600));
+        assert_eq!(seek_of(&state), (1, 10.0));
+        // After the settling time they count again.
+        party.hear(beacon("d2", &id, 500.0, false), at(1200));
+        party.catch_up(&mut state, at(1200));
+        assert_eq!(seek_of(&state), (2, 500.0));
+    }
+
+    #[test]
+    fn a_device_behind_jumps_to_the_furthest_ahead_playing_member() {
+        let t0 = Instant::now();
+        let (mut party, mut state, id) = member(100.0);
+        party.hear(beacon("d1", &id, 103.0, false), t0);
+        party.hear(beacon("d2", &id, 102.0, false), t0);
+        party.catch_up(&mut state, t0);
+        assert_eq!(seek_of(&state), (1, 103.0));
+
+        // The estimate moves on with the clock: a beacon 4 seconds old is 4 seconds further.
+        let (mut party, mut state, id) = member(100.0);
+        party.hear(beacon("d1", &id, 100.0, false), t0);
+        party.catch_up(&mut state, t0 + Duration::from_secs(4));
+        assert_eq!(seek_of(&state), (1, 104.0));
+    }
+
+    #[test]
+    fn nothing_moves_for_a_small_gap_or_a_member_behind() {
+        let t0 = Instant::now();
+        for position in [101.5, 97.0] {
+            let (mut party, mut state, id) = member(100.0);
+            party.hear(beacon("d1", &id, position, false), t0);
+            party.catch_up(&mut state, t0);
+            assert_eq!(seek_of(&state).0, 0, "member at {position}");
+        }
+    }
+
+    #[test]
+    fn no_catch_up_while_buffering_or_paused_or_for_a_target_that_does_not_count() {
+        let t0 = Instant::now();
+        // A member 10 seconds ahead; `change` makes this device or the beacon unfit, `later`
+        // is how long after the beacon this device looks.
+        let seeks = |change: &dyn Fn(&mut State, &mut Value), later: u64| {
+            let (mut party, mut state, id) = member(100.0);
+            let mut ahead = beacon("d1", &id, 110.0, false);
+            change(&mut state, &mut ahead);
+            party.hear(ahead, t0);
+            party.catch_up(&mut state, t0 + Duration::from_secs(later));
+            seek_of(&state).0
+        };
+        assert_eq!(seeks(&|_, _| {}, 0), 1, "the same setup does catch up");
+        assert_eq!(
+            seeks(&|s, _| s.playback.as_mut().unwrap().buffering = true, 0),
+            0
+        );
+        assert_eq!(
+            seeks(&|s, _| s.playback.as_mut().unwrap().paused = true, 0),
+            0
+        );
+        assert_eq!(seeks(&|_, b| b["paused"] = json!(true), 0), 0);
+        assert_eq!(seeks(&|_, b| b["party_id"] = json!("other"), 0), 0);
+        assert_eq!(seeks(&|_, _| {}, 7), 0, "a beacon older than six seconds");
+    }
+
+    #[test]
+    fn at_most_one_catch_up_every_five_seconds() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let (mut party, mut state, id) = member(100.0);
+        party.hear(beacon("d1", &id, 110.0, false), t0);
+        party.catch_up(&mut state, t0);
+        assert_eq!(seek_of(&state), (1, 110.0));
+
+        // Still behind two seconds later: too soon.
+        state.playback.as_mut().unwrap().position_secs = 100.0;
+        party.hear(beacon("d1", &id, 112.0, false), at(2));
+        party.catch_up(&mut state, at(2));
+        assert_eq!(seek_of(&state).0, 1);
+
+        party.hear(beacon("d1", &id, 115.0, false), at(5));
+        party.catch_up(&mut state, at(5));
+        assert_eq!(seek_of(&state), (2, 115.0));
     }
 }

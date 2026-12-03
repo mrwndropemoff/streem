@@ -43,12 +43,14 @@ pub(crate) enum Heard {
     Devices(Vec<Value>),
     /// The payload of a `beacon` event another device broadcast.
     Beacon(Value),
+    /// The payload of a `control` event another device broadcast.
+    Control(Value),
 }
 
 /// The open (or reopening) connection. Dropping it closes the socket.
 pub(crate) struct Link {
     presence: watch::Sender<Value>,
-    beacons: mpsc::UnboundedSender<Value>,
+    outbox: mpsc::UnboundedSender<(&'static str, Value)>,
     task: JoinHandle<()>,
 }
 
@@ -70,7 +72,7 @@ impl Link {
         F: Future<Output = Option<String>> + Send,
     {
         let (presence, watched) = watch::channel(announce);
-        let (beacons, mut outbox) = mpsc::unbounded_channel();
+        let (outbox, mut queued) = mpsc::unbounded_channel();
         let channel = Channel {
             url: websocket_url(config),
             topic: format!("realtime:account:{account_id}"),
@@ -81,7 +83,7 @@ impl Link {
             let mut retry = timing.first_retry;
             loop {
                 if channel
-                    .session(&token, &watched, &mut outbox, &on_heard)
+                    .session(&token, &watched, &mut queued, &on_heard)
                     .await
                 {
                     retry = timing.first_retry;
@@ -93,15 +95,15 @@ impl Link {
         });
         Link {
             presence,
-            beacons,
+            outbox,
             task,
         }
     }
 
-    /// Broadcasts a `beacon` event to the other devices. Dropped while not connected: a beacon
-    /// that is late is of no use.
-    pub(crate) fn beacon(&self, payload: Value) {
-        let _ = self.beacons.send(payload);
+    /// Broadcasts `event` (`beacon` or `control`) to the other devices. Dropped while not
+    /// connected: what is late is of no use.
+    pub(crate) fn broadcast(&self, event: &'static str, payload: Value) {
+        let _ = self.outbox.send((event, payload));
     }
 
     /// Announces this device's presence again, when it differs from the last one.
@@ -144,7 +146,7 @@ impl Channel {
         &self,
         token: &T,
         announce: &watch::Receiver<Value>,
-        outbox: &mut mpsc::UnboundedReceiver<Value>,
+        outbox: &mut mpsc::UnboundedReceiver<(&'static str, Value)>,
         on_heard: &impl Fn(Heard),
     ) -> bool
     where
@@ -223,6 +225,10 @@ impl Channel {
                             on_heard(Heard::Beacon(message["payload"]["payload"].clone()));
                             None
                         }
+                        Some("broadcast") if message["payload"]["event"] == "control" => {
+                            on_heard(Heard::Control(message["payload"]["payload"].clone()));
+                            None
+                        }
                         _ => None,
                     }
                 }
@@ -248,8 +254,8 @@ impl Channel {
                 Ok(()) = announce.changed(), if joined => {
                     Some(track(&self.topic, announce.borrow_and_update().clone(), &mut frame))
                 }
-                Some(beacon) = outbox.recv() => joined.then(|| {
-                    let payload = json!({ "type": "broadcast", "event": "beacon", "payload": beacon });
+                Some((event, body)) = outbox.recv() => joined.then(|| {
+                    let payload = json!({ "type": "broadcast", "event": event, "payload": body });
                     frame(&self.topic, "broadcast", payload).1
                 }),
             };

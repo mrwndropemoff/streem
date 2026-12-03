@@ -65,8 +65,8 @@ Chat, reactions, voice, a host role, pausing everyone on buffering, parties acro
 
 ## Acceptance checks
 
-- [ ] `cargo test -p streem-core` passes, including tests that: a local `SetPaused(true)` in a party emits one `control` with `pause` and the current position, and none when not in a party; a received `pause` sets `paused` and, when 3 seconds away, a seek to the sender's position; when 0.5 seconds away, no seek; a received `play` clears `paused`; a received `seek` sets a new `SeekRequest` and keeps the paused state; a received `control` emits no `control` in response; a `control` for another party is ignored; a message with this device's id is ignored.
-- [ ] Catch-up tests with an injected clock: another member 3 seconds ahead causes one seek to its estimate; 1.5 seconds ahead causes none; another member 3 seconds behind causes none; while this device is buffering, none; while this device is paused, none; a paused member ahead is not a target; two triggers 2 seconds apart cause one seek, and a third after 5 seconds causes another; a beacon older than 6 seconds is not a target; the catch-up seek emits no `control`.
+- [x] `cargo test -p streem-core` passes, including tests that: a local `SetPaused(true)` in a party emits one `control` with `pause` and the current position, and none when not in a party; a received `pause` sets `paused` and, when 3 seconds away, a seek to the sender's position; when 0.5 seconds away, no seek; a received `play` clears `paused`; a received `seek` sets a new `SeekRequest` and keeps the paused state; a received `control` emits no `control` in response; a `control` for another party is ignored; a message with this device's id is ignored.
+- [x] Catch-up tests with an injected clock: another member 3 seconds ahead causes one seek to its estimate; 1.5 seconds ahead causes none; another member 3 seconds behind causes none; while this device is buffering, none; while this device is paused, none; a paused member ahead is not a target; two triggers 2 seconds apart cause one seek, and a third after 5 seconds causes another; a beacon older than 6 seconds is not a target; the catch-up seek emits no `control`.
 - [ ] `cargo run -p streem-desktop` twice with two `STREEM_DATA_DIR` values, same **account**, two **profiles**, both in one **watch party**.
 
 ## Human check
@@ -88,3 +88,8 @@ Chat, reactions, voice, a host role, pausing everyone on buffering, parties acro
 - When done, tick the boxes and add a line under `## Comments` saying what you verified and how.
 
 ## Comments
+
+- Verified: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass. Control and catch-up rules are unit-tested in `party.rs` with an injected `Instant`; one test through `Core` against the local Realtime stand-in checks that a local pause is broadcast and a received play is not sent back.
+- Not verified: the two-copy `cargo run` and the Human check (needs a display, mpv and two profiles). Left unticked.
+- Added beyond the ticket: after any control, stored beacons are dropped and beacons arriving within 1 second are ignored (`CONTROL_SETTLE`), because a beacon already in flight would make a device that just followed a seek jump back to where it was (review finding).
+- Known limit: a received `seek` or `play` does not itself trigger a catch-up check; the next beacon or report does.

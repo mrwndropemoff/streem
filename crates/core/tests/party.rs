@@ -546,3 +546,70 @@ async fn the_streams_are_asked_with_my_key_and_without_one_the_addon_is_skipped(
     );
     assert!(state.party.is_none() && state.playback.is_none());
 }
+
+// ---- Synced controls -------------------------------------------------------------------------
+
+impl Supabase {
+    /// Another device broadcasts a pause, play or seek in its party.
+    fn control(&self, party: &str, action: &str, position_secs: f64) {
+        let control = json!({
+            "party_id": party, "device_id": "other", "action": action,
+            "position_secs": position_secs,
+        });
+        let message = json!({
+            "topic": TOPIC, "event": "broadcast", "ref": null,
+            "payload": { "type": "broadcast", "event": "control", "payload": control },
+        });
+        let _ = self.push.send(message.to_string());
+    }
+}
+
+#[tokio::test]
+async fn a_pause_is_sent_to_the_party_and_one_received_is_not_sent_back() {
+    let mut supabase = supabase().await;
+    let addons = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = party_of("org.example.one", "Film.mkv", "Direct");
+    let core = watching_from(&mut supabase, &addons, dir.path(), other).await;
+    core.send(Command::JoinParty {
+        party_id: "x".into(),
+    });
+    supabase.beacon("x", 100.0, false);
+    wait_for(&core, "playing", |s| s.playback.is_some()).await;
+
+    core.send(Command::SetPaused(true));
+    let sent = supabase
+        .frame("a control", |f| {
+            f["event"] == "broadcast" && f["payload"]["event"] == "control"
+        })
+        .await;
+    let sent = &sent["payload"]["payload"];
+    assert_eq!(
+        (sent["party_id"].as_str(), sent["action"].as_str()),
+        (Some("x"), Some("pause"))
+    );
+
+    // A play from the other device plays here, and nothing is broadcast about it. The beacon
+    // that follows every control proves the device had its chance to answer.
+    supabase.control("x", "play", 105.0);
+    supabase
+        .frame("a beacon after the play", |f| {
+            assert_ne!(
+                f["payload"]["event"], "control",
+                "a received control was sent back"
+            );
+            f["payload"]["event"] == "beacon" && f["payload"]["payload"]["paused"] == false
+        })
+        .await;
+    assert!(
+        !wait_for(&core, "playing again", |s| s
+            .playback
+            .as_ref()
+            .is_some_and(|p| !p.paused))
+        .await
+        .playback
+        .as_ref()
+        .unwrap()
+        .paused
+    );
+}
