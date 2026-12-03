@@ -235,16 +235,13 @@ impl App {
         let store = open_store(self.data_dir.clone()).await;
         let worker = tokio::spawn(store_worker(store.clone(), job_inbox, self.sender.clone()));
         let client = http_client();
-        let auth = self
-            .backend
+        let config = self.backend.take();
+        let auth = config
             .clone()
             .map(|config| Arc::new(Auth::new(client.clone(), config, &self.data_dir)));
-        let rest = match (&auth, self.backend.take()) {
-            (Some(auth), Some(config)) => {
-                Some(Arc::new(Rest::new(client.clone(), config, auth.clone())))
-            }
-            _ => None,
-        };
+        let rest = config
+            .zip(auth.clone())
+            .map(|(config, auth)| Arc::new(Rest::new(client.clone(), config, auth)));
         // Which sign-in, sign-up or sign-out the running Auth requests belong to.
         let mut auth_generation = 0;
         // **Account** switches queued on the disk worker and not finished yet. Until they are,
@@ -597,9 +594,11 @@ impl App {
                     sync_running = false;
                     if generation == auth_generation {
                         state.offline = offline.unwrap_or(state.offline);
-                        if changed.contains(&"profiles") {
-                            let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
-                        }
+                    }
+                    // Even from a stale pass: its rows were written for the **account** still
+                    // open, and the answer is dropped when no one is signed in.
+                    if changed.contains(&"profiles") {
+                        let _ = jobs.send(StoreJob::Profile(ProfileJob::Load));
                     }
                 }
                 Message::Command(

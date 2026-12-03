@@ -1,4 +1,4 @@
-//! The profile picker, shown in place of everything else when someone is signed in and no
+//! The **profile** picker, shown in place of everything else when someone is signed in and no
 //! **profile** is chosen. Everything here is drawing; every change is a `Command`.
 
 use eframe::egui;

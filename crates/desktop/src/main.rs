@@ -125,7 +125,7 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| self.sign_in.ui(ui, state, &self.core));
     }
 
-    /// The profile picker, shown in place of everything else while no profile is chosen. Like
+    /// The **profile** picker, shown in place of everything else while no **profile** is chosen. Like
     /// the sign-in screen, it puts the screens back to where the app starts.
     fn show_profiles(&mut self, ui: &mut egui::Ui, state: &State) {
         self.after_playback(&ui.ctx().clone());

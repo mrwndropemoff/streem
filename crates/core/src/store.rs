@@ -65,7 +65,7 @@ const MIGRATIONS: &[&str] = &[
     )",
     // 5: the **profiles** of the **account**, and how far each synced table was pulled.
     // `deleted`, `dirty` and `updated_at` are used by sync. The other columns are the
-    // remote ones; the last three are the **profile**'s overrides.
+    // remote ones; the last three are the **profile**'s **overrides**.
     "CREATE TABLE profiles (
         id              TEXT PRIMARY KEY,
         account_id      TEXT    NOT NULL,
@@ -299,6 +299,7 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Saves a new **profile** of the **account**.
     pub fn create_profile(&self, id: &str, name: &str) -> Result<(), StoreError> {
         self.lock().execute(
             "INSERT INTO profiles (id, account_id, name, updated_at, deleted, dirty)
@@ -308,8 +309,8 @@ impl Store {
         Ok(())
     }
 
-    /// A change is always later than the one before it, even within the same millisecond, so
-    /// the server never takes it for a stale write.
+    /// Renames a **profile**. A change is always later than the one before it, even within the
+    /// same millisecond, so the server never takes it for a stale write.
     pub fn rename_profile(&self, id: &str, name: &str) -> Result<(), StoreError> {
         self.lock().execute(
             "UPDATE profiles SET name = ?3, dirty = 1, updated_at = MAX(?4, updated_at + 1)

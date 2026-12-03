@@ -76,9 +76,8 @@ pub(crate) async fn run_pass(rest: &Rest, store: &Store, account_id: &str) -> Ou
                 break;
             }
             Err(Failure::Rest(RestError::SignedOut)) => break,
-            // The server answered, or the disk failed; the other tables may still work.
-            Err(Failure::Rest(RestError::Failed)) => outcome.offline = Some(false),
-            Err(Failure::Store) => {}
+            // The server refused it, or the disk failed; the other tables may still work.
+            Err(Failure::Rest(RestError::Failed) | Failure::Store) => {}
         }
     }
     outcome
